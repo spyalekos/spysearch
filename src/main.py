@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import os
 import sys
+import time
 import webbrowser
 from pathlib import Path
 
@@ -33,6 +35,7 @@ from src.search_engine import (
     format_size,
     format_ts,
     search_files,
+    sort_entries,
 )
 from src.thumb_cache import clear_thumbnail_cache, generate_thumbnail, get_cached_thumbnail
 from src.tray_service import (
@@ -40,6 +43,7 @@ from src.tray_service import (
     bring_window_to_front_x11,
     open_containing_folder,
     open_file_native,
+    open_url_native,
     terminate_process_tree,
 )
 from src.version import __app_name__, __copyright__, __version__
@@ -70,19 +74,24 @@ GPS_FILTER_OPTIONS: list[tuple[GpsFilterType, str]] = [
 ]
 
 
+_THUMB_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=6)
+_x11_disp = None
+
+
 def _is_alt_or_ctrl_pressed_x11() -> bool:
-    """Query live X11 modifier mask so Alt+Wheel works reliably without key-up events."""
+    """Query live X11 modifier mask using a persistent Display connection."""
+    global _x11_disp
     if sys.platform != "linux" or not os.environ.get("DISPLAY"):
         return False
     try:
         from Xlib import display
 
-        disp = display.Display()
-        mask = disp.screen().root.query_pointer().mask
-        disp.close()
-        # Mod1Mask (Alt) = 0x08, ControlMask = 0x04
+        if _x11_disp is None:
+            _x11_disp = display.Display()
+        mask = _x11_disp.screen().root.query_pointer().mask
         return bool(mask & (0x08 | 0x04))
     except Exception:
+        _x11_disp = None
         return False
 
 
@@ -152,6 +161,7 @@ async def main(page: ft.Page) -> None:
         "debounce_task": None,
         "thumb_task": None,
         "alt_or_ctrl_down": False,
+        "last_url_open_ts": 0.0,
         "window_hidden": False,
         "is_closing": False,
     }
@@ -214,7 +224,6 @@ async def main(page: ft.Page) -> None:
         page.run_task(safe_exit_async)
 
     tray_service = TrayService(on_toggle=toggle_window, on_exit=trigger_exit, loop=loop, lang=state["lang"])
-    tray_service.start()
 
     async def on_window_event(e: ft.WindowEvent) -> None:
         if e.type == ft.WindowEventType.CLOSE:
@@ -506,13 +515,13 @@ async def main(page: ft.Page) -> None:
 
         inspector_panel.visible = True
         exif = entry.exif
-        if exif is None and entry.category == "image":
-            exif = extract_exif_fast(entry.path, entry.mtime_ns)
+        if entry.category == "image" and (exif is None or not exif.raw_tags):
+            exif = extract_exif_fast(entry.path, entry.mtime_ns, full_tags=True)
             entry.exif = exif
 
         preview_src = get_cached_thumbnail(entry.path, entry.mtime_ns)
         if not preview_src and entry.category == "image":
-            preview_src = entry.path
+            preview_src = generate_thumbnail(entry.path, entry.mtime_ns)
 
         if preview_src:
             preview_widget: ft.Control = ft.Container(
@@ -705,10 +714,17 @@ async def main(page: ft.Page) -> None:
         show_snack(notice)
 
     async def _open_url(url: str) -> None:
+        now = time.monotonic()
+        if now - state["last_url_open_ts"] < 1.5:
+            return
+        state["last_url_open_ts"] = now
         try:
-            await url_launcher.launch_url(url)
+            open_url_native(url)
         except Exception:
-            webbrowser.open(url)
+            try:
+                await url_launcher.launch_url(url)
+            except Exception:
+                webbrowser.open(url)
 
     # --- EXIF Editing & Stripping Actions ---
     async def _strip_single_gps(path: str) -> None:
@@ -919,15 +935,32 @@ async def main(page: ft.Page) -> None:
         view_toggle_btn.update()
         _render_results()
 
+    def _can_resort_in_memory(new_sort_by: str) -> bool:
+        if not state["results"]:
+            return False
+        if new_sort_by == "date_taken":
+            return all(e.category != "image" or e.exif is not None for e in state["results"])
+        return True
+
     def _toggle_sort_dir() -> None:
         state["sort_desc"] = not state["sort_desc"]
         sort_dir_btn.icon = ft.Icons.ARROW_DOWNWARD if state["sort_desc"] else ft.Icons.ARROW_UPWARD
         sort_dir_btn.update()
-        schedule_search(immediate=True)
+        if _can_resort_in_memory(state["sort_by"]):
+            sort_entries(state["results"], state["sort_by"], bool(state["sort_desc"]))
+            _render_results()
+            page.run_task(generate_thumbs_worker, state["results"][: state["visible_count"]], state["search_seq"])
+        else:
+            schedule_search(immediate=True)
 
     def _on_filter_change(key: str, value) -> None:
         state[key] = value
-        schedule_search(immediate=True)
+        if key == "sort_by" and _can_resort_in_memory(str(value)):
+            sort_entries(state["results"], state["sort_by"], bool(state["sort_desc"]))
+            _render_results()
+            page.run_task(generate_thumbs_worker, state["results"][: state["visible_count"]], state["search_seq"])
+        else:
+            schedule_search(immediate=True)
 
     def _select_category(cat: CategoryType) -> None:
         state["category"] = cat
@@ -1242,29 +1275,34 @@ async def main(page: ft.Page) -> None:
         results_host.update()
         _update_load_more_btn()
 
-    # --- Async Search & Thumbnail Workers (flet-desktop-repaint compliant) ---
+    # --- Async Search & Thumbnail Workers (parallel + flet-desktop-repaint compliant) ---
     async def generate_thumbs_worker(entries: list[FileEntry], seq: int) -> None:
-        media_entries = [e for e in entries if e.category in ("image", "video")]
+        media_entries = [
+            e for e in entries
+            if e.category in ("image", "video") and not get_cached_thumbnail(e.path, e.mtime_ns)
+        ]
         if not media_entries:
             return
-        for idx, ent in enumerate(media_entries):
+        batch_size = 6
+        for i in range(0, len(media_entries), batch_size):
             if seq != state["search_seq"] or state["is_closing"]:
                 return
-            if get_cached_thumbnail(ent.path, ent.mtime_ns):
-                continue
-            tp = await asyncio.to_thread(generate_thumbnail, ent.path, ent.mtime_ns)
+            batch = media_entries[i : i + batch_size]
+            paths = await asyncio.gather(
+                *[loop.run_in_executor(_THUMB_POOL, generate_thumbnail, ent.path, ent.mtime_ns) for ent in batch]
+            )
             if seq != state["search_seq"] or state["is_closing"]:
                 return
-            if tp and ent.path in thumb_controls:
-                for img_ctrl in thumb_controls[ent.path]:
-                    img_ctrl.src = tp
-                    img_ctrl.visible = True
-                    try:
-                        img_ctrl.update()
-                    except Exception:
-                        pass
-            if idx % 2 == 0:
-                await asyncio.sleep(0.01)
+            for ent, tp in zip(batch, paths):
+                if tp and ent.path in thumb_controls:
+                    for img_ctrl in thumb_controls[ent.path]:
+                        img_ctrl.src = tp
+                        img_ctrl.visible = True
+                        try:
+                            img_ctrl.update()
+                        except Exception:
+                            pass
+            await asyncio.sleep(0.01)
 
     async def execute_search(seq: int) -> None:
         if state["window_hidden"] or state["is_closing"]:
@@ -1324,7 +1362,7 @@ async def main(page: ft.Page) -> None:
 
         async def _debounced() -> None:
             if not immediate:
-                await asyncio.sleep(0.28)
+                await asyncio.sleep(0.14)
             if seq == state["search_seq"]:
                 await execute_search(seq)
 
@@ -1501,12 +1539,56 @@ async def main(page: ft.Page) -> None:
         ],
     )
 
+    # Pre-load instant home entries before first frame when starting in 'all' mode
+    preloaded = False
+    if state["category"] == "all" and not state["query"].strip() and state["home_only"]:
+        init_entries, init_err = search_files(
+            "",
+            "all",
+            True,
+            False,
+            int(state["limit"]),
+            "all",
+            "",
+            state["sort_by"],
+            bool(state["sort_desc"]),
+            bool(state["include_hidden"]),
+            state["lang"],
+        )
+        if not init_err:
+            state["results"] = init_entries
+            state["visible_count"] = PAGE_SIZE
+            shown = min(len(init_entries), PAGE_SIZE)
+            status_text.value = tr("status_counts", mode=tr("status_mode_all"), q_part="", shown=shown, total=len(init_entries))
+            visible_entries = init_entries[:PAGE_SIZE]
+            if visible_entries:
+                grid = ft.GridView(
+                    max_extent=state["thumb_size"] + 28,
+                    child_aspect_ratio=0.82,
+                    spacing=10,
+                    run_spacing=10,
+                    padding=ft.Padding.all(10),
+                    controls=[_build_grid_card(ent) for ent in visible_entries],
+                )
+                state["active_grid"] = grid
+                results_host.content = grid
+            rem = len(init_entries) - shown
+            if rem > 0:
+                load_more_btn.visible = True
+                load_more_btn.content = ft.Text(tr("load_more", step=min(PAGE_SIZE, rem), shown=shown, total=len(init_entries)), size=11)
+            preloaded = True
+
     page.add(main_layout)
     page.window.visible = True
     page.update()
 
-    # Run initial search right after first render
-    schedule_search(immediate=True)
+    # Defer tray startup until after first frame is visible
+    tray_service.start()
+
+    if preloaded:
+        state["thumb_task"] = page.run_task(generate_thumbs_worker, state["results"][:PAGE_SIZE], state["search_seq"])
+    else:
+        schedule_search(immediate=True)
 
 
 if __name__ == "__main__":

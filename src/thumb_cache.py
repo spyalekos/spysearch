@@ -8,18 +8,21 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from PIL import Image, ImageOps
-
 from .exif_manager import IMAGE_EXTENSIONS, VIDEO_EXTENSIONS
 
 THUMB_MAX_SIZE = (360, 360)
+_CACHE_DIR: Path | None = None
 
 
 def get_cache_dir() -> Path:
-    """Return the XDG cache directory for SpySearch thumbnails."""
+    """Return the XDG cache directory for SpySearch thumbnails (memoized)."""
+    global _CACHE_DIR
+    if _CACHE_DIR is not None:
+        return _CACHE_DIR
     base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
     cache_dir = Path(base) / "spysearch" / "thumbs"
     cache_dir.mkdir(parents=True, exist_ok=True)
+    _CACHE_DIR = cache_dir
     return cache_dir
 
 
@@ -48,7 +51,11 @@ def generate_thumbnail(path: str, mtime_ns: int) -> str | None:
 
     if ext in IMAGE_EXTENSIONS:
         try:
+            from PIL import Image, ImageOps
+
             with Image.open(path) as img:
+                if img.format == "JPEG":
+                    img.draft("RGB", (THUMB_MAX_SIZE[0] * 2, THUMB_MAX_SIZE[1] * 2))
                 img = ImageOps.exif_transpose(img)
                 if img.mode == "P" or "transparency" in img.info:
                     img = img.convert("RGBA")
@@ -58,9 +65,9 @@ def generate_thumbnail(path: str, mtime_ns: int) -> str | None:
                     img = bg
                 elif img.mode not in ("RGB", "L"):
                     img = img.convert("RGB")
-                img.thumbnail(THUMB_MAX_SIZE, Image.Resampling.LANCZOS)
+                img.thumbnail(THUMB_MAX_SIZE, Image.Resampling.BILINEAR)
                 tmp_path = tp.with_suffix(".tmp.jpg")
-                img.save(tmp_path, format="JPEG", quality=85, optimize=True)
+                img.save(tmp_path, format="JPEG", quality=82, optimize=False)
                 os.replace(tmp_path, tp)
                 return str(tp)
         except Exception:

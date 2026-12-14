@@ -1,21 +1,24 @@
-"""Fast EXIF/GPS extraction (Pillow) and safe metadata editing/stripping (exiftool)."""
+"""Fast EXIF/GPS extraction (Pillow + SQLite WAL cache) and safe metadata editing (exiftool)."""
 
 from __future__ import annotations
 
+import concurrent.futures
 import os
 import shutil
+import sqlite3
 import subprocess
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 from typing import Any
-
-from PIL import ExifTags, Image
 
 from .i18n import t
 
 IMAGE_EXTENSIONS = {
     ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".tiff", ".tif", ".heic", ".heif",
 }
+EXIF_CAPABLE_EXTENSIONS = {".jpg", ".jpeg", ".tiff", ".tif", ".webp", ".heic", ".heif"}
 VIDEO_EXTENSIONS = {
     ".mp4", ".mkv", ".avi", ".mov", ".webm", ".wmv", ".flv", ".m4v", ".3gp", ".mpg", ".mpeg",
 }
@@ -59,16 +62,71 @@ class ExifInfo:
 
 _EXIF_CACHE: dict[tuple[str, int], ExifInfo] = {}
 _MAX_CACHE_ENTRIES = 10000
+_DB_LOCK = threading.Lock()
+_DB_CONN: sqlite3.Connection | None = None
+
+
+def _get_db() -> sqlite3.Connection | None:
+    global _DB_CONN
+    if _DB_CONN is not None:
+        return _DB_CONN
+    try:
+        base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+        db_dir = Path(base) / "spysearch"
+        db_dir.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(db_dir / "exif_cache.sqlite"), check_same_thread=False)
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS exif_cache (
+                path TEXT PRIMARY KEY,
+                mtime_ns INTEGER NOT NULL,
+                has_exif INTEGER NOT NULL,
+                has_gps INTEGER NOT NULL,
+                lat REAL,
+                lon REAL,
+                altitude REAL,
+                date_taken REAL,
+                date_taken_str TEXT,
+                camera_make TEXT,
+                camera_model TEXT,
+                width INTEGER,
+                height INTEGER
+            )
+            """
+        )
+        conn.commit()
+        _DB_CONN = conn
+        return conn
+    except Exception:
+        return None
 
 
 def invalidate_exif_cache(path: str | None = None) -> None:
     """Invalidate cached EXIF entries for a specific path or all paths."""
     if path is None:
         _EXIF_CACHE.clear()
+        with _DB_LOCK:
+            conn = _get_db()
+            if conn is not None:
+                try:
+                    conn.execute("DELETE FROM exif_cache")
+                    conn.commit()
+                except Exception:
+                    pass
         return
     keys = [k for k in _EXIF_CACHE if k[0] == path]
     for k in keys:
         _EXIF_CACHE.pop(k, None)
+    with _DB_LOCK:
+        conn = _get_db()
+        if conn is not None:
+            try:
+                conn.execute("DELETE FROM exif_cache WHERE path = ?", (path,))
+                conn.commit()
+            except Exception:
+                pass
 
 
 def _to_float(val: Any) -> float | None:
@@ -142,16 +200,24 @@ def _parse_exif_datetime(dt_str: str) -> tuple[float | None, str]:
     return None, s
 
 
-def extract_exif_fast(path: str, mtime_ns: int = 0) -> ExifInfo:
-    """Extract EXIF, dimensions, and GPS metadata from an image quickly using Pillow."""
-    ext = os.path.splitext(path)[1].lower()
-    if ext not in IMAGE_EXTENSIONS:
-        return ExifInfo()
+def _row_to_exif(row: tuple) -> ExifInfo:
+    return ExifInfo(
+        has_exif=bool(row[2]),
+        has_gps=bool(row[3]),
+        lat=row[4],
+        lon=row[5],
+        altitude=row[6],
+        date_taken=row[7],
+        date_taken_str=row[8] or "",
+        camera_make=row[9] or "",
+        camera_model=row[10] or "",
+        width=row[11],
+        height=row[12],
+    )
 
-    cache_key = (path, mtime_ns)
-    cached = _EXIF_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
+
+def _parse_image_exif(path: str, full_tags: bool = False) -> ExifInfo:
+    from PIL import ExifTags, Image
 
     info = ExifInfo()
     try:
@@ -168,10 +234,6 @@ def extract_exif_fast(path: str, mtime_ns: int = 0) -> ExifInfo:
 
                 info.camera_make = _clean_str(base_tags.get("Make"))
                 info.camera_model = _clean_str(base_tags.get("Model"))
-                info.lens_model = _clean_str(base_tags.get("LensModel"))
-                info.artist = _clean_str(base_tags.get("Artist"))
-                info.copyright = _clean_str(base_tags.get("Copyright"))
-                info.description = _clean_str(base_tags.get("ImageDescription"))
 
                 dt_raw = (
                     base_tags.get("DateTimeOriginal")
@@ -183,26 +245,6 @@ def extract_exif_fast(path: str, mtime_ns: int = 0) -> ExifInfo:
                     info.date_taken = ts
                     info.date_taken_str = disp
 
-                iso_val = base_tags.get("ISOSpeedRatings") or base_tags.get("PhotographicSensitivity")
-                if iso_val is not None:
-                    info.iso = f"ISO {iso_val}"
-
-                fnum = _to_float(base_tags.get("FNumber"))
-                if fnum:
-                    info.aperture = f"f/{fnum:.1f}"
-
-                exp = _to_float(base_tags.get("ExposureTime"))
-                if exp:
-                    if exp >= 1.0:
-                        info.shutter_speed = f"{exp:.1f}s"
-                    elif exp > 0:
-                        info.shutter_speed = f"1/{round(1.0 / exp)}s"
-
-                fl = _to_float(base_tags.get("FocalLength"))
-                if fl:
-                    info.focal_length = f"{fl:.0f}mm"
-
-                # GPS IFD
                 gps_ifd = exif.get_ifd(ExifTags.IFD.GPSInfo)
                 if gps_ifd:
                     gps_tags = {ExifTags.GPSTAGS.get(k, str(k)): v for k, v in gps_ifd.items()}
@@ -219,21 +261,212 @@ def extract_exif_fast(path: str, mtime_ns: int = 0) -> ExifInfo:
                             alt = -abs(alt)
                         info.altitude = round(alt, 1)
 
-                # Build clean raw_tags dict for Inspector
-                skip_keys = {"MakerNote", "UserComment", "PrintImageMatching", "GPSInfo"}
-                for k, v in base_tags.items():
-                    if str(k) in skip_keys:
-                        continue
-                    s_val = _clean_str(v)
-                    if s_val and len(s_val) <= 160:
-                        info.raw_tags[str(k)] = s_val
+                if full_tags:
+                    info.lens_model = _clean_str(base_tags.get("LensModel"))
+                    info.artist = _clean_str(base_tags.get("Artist"))
+                    info.copyright = _clean_str(base_tags.get("Copyright"))
+                    info.description = _clean_str(base_tags.get("ImageDescription"))
+
+                    iso_val = base_tags.get("ISOSpeedRatings") or base_tags.get("PhotographicSensitivity")
+                    if iso_val is not None:
+                        info.iso = f"ISO {iso_val}"
+
+                    fnum = _to_float(base_tags.get("FNumber"))
+                    if fnum:
+                        info.aperture = f"f/{fnum:.1f}"
+
+                    exp = _to_float(base_tags.get("ExposureTime"))
+                    if exp:
+                        if exp >= 1.0:
+                            info.shutter_speed = f"{exp:.1f}s"
+                        elif exp > 0:
+                            info.shutter_speed = f"1/{round(1.0 / exp)}s"
+
+                    fl = _to_float(base_tags.get("FocalLength"))
+                    if fl:
+                        info.focal_length = f"{fl:.0f}mm"
+
+                    skip_keys = {"MakerNote", "UserComment", "PrintImageMatching", "GPSInfo"}
+                    for k, v in base_tags.items():
+                        if str(k) in skip_keys:
+                            continue
+                        s_val = _clean_str(v)
+                        if s_val and len(s_val) <= 160:
+                            info.raw_tags[str(k)] = s_val
     except Exception:
         pass
-
-    if len(_EXIF_CACHE) >= _MAX_CACHE_ENTRIES:
-        _EXIF_CACHE.clear()
-    _EXIF_CACHE[cache_key] = info
     return info
+
+
+def extract_exif_fast(path: str, mtime_ns: int = 0, full_tags: bool = False) -> ExifInfo:
+    """Extract EXIF, dimensions, and GPS metadata from an image quickly."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext not in IMAGE_EXTENSIONS:
+        return ExifInfo()
+
+    if not full_tags and ext not in EXIF_CAPABLE_EXTENSIONS:
+        return ExifInfo()
+
+    cache_key = (path, mtime_ns)
+    if not full_tags:
+        cached = _EXIF_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        with _DB_LOCK:
+            conn = _get_db()
+            if conn is not None:
+                try:
+                    row = conn.execute(
+                        "SELECT * FROM exif_cache WHERE path = ? AND mtime_ns = ?",
+                        (path, mtime_ns),
+                    ).fetchone()
+                    if row is not None:
+                        info = _row_to_exif(row)
+                        _EXIF_CACHE[cache_key] = info
+                        return info
+                except Exception:
+                    pass
+
+    info = _parse_image_exif(path, full_tags=full_tags)
+
+    if not full_tags:
+        if len(_EXIF_CACHE) >= _MAX_CACHE_ENTRIES:
+            _EXIF_CACHE.clear()
+        _EXIF_CACHE[cache_key] = info
+        with _DB_LOCK:
+            conn = _get_db()
+            if conn is not None:
+                try:
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO exif_cache
+                        (path, mtime_ns, has_exif, has_gps, lat, lon, altitude,
+                         date_taken, date_taken_str, camera_make, camera_model, width, height)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            path,
+                            mtime_ns,
+                            int(info.has_exif),
+                            int(info.has_gps),
+                            info.lat,
+                            info.lon,
+                            info.altitude,
+                            info.date_taken,
+                            info.date_taken_str,
+                            info.camera_make,
+                            info.camera_model,
+                            info.width,
+                            info.height,
+                        ),
+                    )
+                    conn.commit()
+                except Exception:
+                    pass
+
+    return info
+
+
+def extract_exif_batch(items: list[tuple[str, int]]) -> dict[str, ExifInfo]:
+    """Batch-extract summary EXIF/GPS for many images using SQLite cache + parallel threads."""
+    results: dict[str, ExifInfo] = {}
+    misses: list[tuple[str, int]] = []
+
+    for path, mtime_ns in items:
+        ext = os.path.splitext(path)[1].lower()
+        if ext not in EXIF_CAPABLE_EXTENSIONS:
+            results[path] = ExifInfo()
+            continue
+        cached = _EXIF_CACHE.get((path, mtime_ns))
+        if cached is not None:
+            results[path] = cached
+        else:
+            misses.append((path, mtime_ns))
+
+    if not misses:
+        return results
+
+    # 1. Batched SQLite lookup
+    remaining: list[tuple[str, int]] = []
+    with _DB_LOCK:
+        conn = _get_db()
+        if conn is not None:
+            try:
+                for i in range(0, len(misses), 500):
+                    chunk = misses[i : i + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    rows = conn.execute(
+                        f"SELECT * FROM exif_cache WHERE path IN ({placeholders})",
+                        [p for p, _ in chunk],
+                    ).fetchall()
+                    by_path = {r[0]: r for r in rows}
+                    for path, mtime_ns in chunk:
+                        row = by_path.get(path)
+                        if row is not None and row[1] == mtime_ns:
+                            info = _row_to_exif(row)
+                            _EXIF_CACHE[(path, mtime_ns)] = info
+                            results[path] = info
+                        else:
+                            remaining.append((path, mtime_ns))
+            except Exception:
+                remaining = misses
+        else:
+            remaining = misses
+
+    if not remaining:
+        return results
+
+    # 2. Parallel Pillow parsing for cache misses
+    def _parse_one(item: tuple[str, int]) -> tuple[str, int, ExifInfo]:
+        p, mns = item
+        return p, mns, _parse_image_exif(p, full_tags=False)
+
+    parsed: list[tuple[str, int, ExifInfo]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        for p, mns, info in pool.map(_parse_one, remaining):
+            parsed.append((p, mns, info))
+            if len(_EXIF_CACHE) >= _MAX_CACHE_ENTRIES:
+                _EXIF_CACHE.clear()
+            _EXIF_CACHE[(p, mns)] = info
+            results[p] = info
+
+    # 3. Single bulk SQLite upsert
+    if parsed:
+        with _DB_LOCK:
+            conn = _get_db()
+            if conn is not None:
+                try:
+                    conn.executemany(
+                        """
+                        INSERT OR REPLACE INTO exif_cache
+                        (path, mtime_ns, has_exif, has_gps, lat, lon, altitude,
+                         date_taken, date_taken_str, camera_make, camera_model, width, height)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        [
+                            (
+                                p,
+                                mns,
+                                int(info.has_exif),
+                                int(info.has_gps),
+                                info.lat,
+                                info.lon,
+                                info.altitude,
+                                info.date_taken,
+                                info.date_taken_str,
+                                info.camera_make,
+                                info.camera_model,
+                                info.width,
+                                info.height,
+                            )
+                            for p, mns, info in parsed
+                        ],
+                    )
+                    conn.commit()
+                except Exception:
+                    pass
+
+    return results
 
 
 def has_exiftool() -> bool:
@@ -250,7 +483,6 @@ def strip_gps(paths: list[str], lang: str = "el") -> tuple[int, str]:
 
     ok = 0
     errors: list[str] = []
-    # Process in chunks to avoid command-line length limits
     chunk_size = 50
     for i in range(0, len(paths), chunk_size):
         batch = paths[i : i + chunk_size]

@@ -12,13 +12,12 @@ import sys
 import threading
 from typing import Callable
 
-from PIL import Image, ImageDraw
-
 from .i18n import t
 
 
-def create_tray_icon_image() -> Image.Image:
-    """Create a crisp 64x64 SpySearch icon in memory."""
+def create_tray_icon_image():
+    """Create a crisp 64x64 SpySearch icon in memory (lazy PIL import)."""
+    from PIL import Image, ImageDraw
     img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
     # Rounded dark-blue background
@@ -99,6 +98,32 @@ def bring_window_to_front_x11(window_title: str = "SpySearch") -> None:
             pass
 
 
+def _clean_subprocess_env() -> dict[str, str]:
+    """Return environment without PyInstaller's LD_LIBRARY_PATH so external apps launch cleanly."""
+    env = os.environ.copy()
+    if getattr(sys, "frozen", False):
+        orig_ld = env.pop("LD_LIBRARY_PATH_ORIG", None)
+        if orig_ld:
+            env["LD_LIBRARY_PATH"] = orig_ld
+        else:
+            env.pop("LD_LIBRARY_PATH", None)
+    return env
+
+
+def open_url_native(url: str) -> None:
+    """Open an HTTP/HTTPS URL with the system default browser."""
+    if sys.platform == "win32":
+        os.startfile(url)  # type: ignore[attr-defined]
+    else:
+        subprocess.Popen(
+            ["xdg-open", url],
+            env=_clean_subprocess_env(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+
 def open_file_native(path: str) -> None:
     """Open a file with the system default application."""
     if sys.platform == "win32":
@@ -106,6 +131,7 @@ def open_file_native(path: str) -> None:
     else:
         subprocess.Popen(
             ["xdg-open", path],
+            env=_clean_subprocess_env(),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
@@ -144,6 +170,7 @@ def open_containing_folder(path: str) -> None:
     parent = abs_path if os.path.isdir(abs_path) else os.path.dirname(abs_path)
     subprocess.Popen(
         ["xdg-open", parent],
+        env=_clean_subprocess_env(),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,

@@ -100,7 +100,7 @@ a = Analysis(
     runtime_hooks=[],
     excludes=excludes,
     noarchive=False,
-    optimize=0,
+    optimize=1,
 )
 
 # 5. Drop unused heavy C-extensions & root-level duplicate Flutter binaries
