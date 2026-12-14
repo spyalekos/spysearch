@@ -1,0 +1,330 @@
+"""Fast EXIF/GPS extraction (Pillow) and safe metadata editing/stripping (exiftool)."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any
+
+from PIL import ExifTags, Image
+
+from .i18n import t
+
+IMAGE_EXTENSIONS = {
+    ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".tiff", ".tif", ".heic", ".heif",
+}
+VIDEO_EXTENSIONS = {
+    ".mp4", ".mkv", ".avi", ".mov", ".webm", ".wmv", ".flv", ".m4v", ".3gp", ".mpg", ".mpeg",
+}
+AUDIO_EXTENSIONS = {
+    ".mp3", ".flac", ".wav", ".ogg", ".m4a", ".aac", ".opus", ".wma",
+}
+DOCUMENT_EXTENSIONS = {
+    ".pdf", ".doc", ".docx", ".odt", ".xls", ".xlsx", ".ods", ".ppt", ".pptx",
+    ".txt", ".md", ".csv", ".json", ".xml", ".html", ".rtf",
+}
+ARCHIVE_EXTENSIONS = {
+    ".zip", ".tar", ".gz", ".bz2", ".xz", ".7z", ".rar", ".zst",
+}
+
+
+@dataclass(slots=True)
+class ExifInfo:
+    """Structured EXIF and GPS metadata for an image file."""
+
+    has_exif: bool = False
+    has_gps: bool = False
+    lat: float | None = None
+    lon: float | None = None
+    altitude: float | None = None
+    date_taken: float | None = None
+    date_taken_str: str = ""
+    camera_make: str = ""
+    camera_model: str = ""
+    lens_model: str = ""
+    width: int | None = None
+    height: int | None = None
+    iso: str = ""
+    aperture: str = ""
+    shutter_speed: str = ""
+    focal_length: str = ""
+    artist: str = ""
+    copyright: str = ""
+    description: str = ""
+    raw_tags: dict[str, str] = field(default_factory=dict)
+
+
+_EXIF_CACHE: dict[tuple[str, int], ExifInfo] = {}
+_MAX_CACHE_ENTRIES = 10000
+
+
+def invalidate_exif_cache(path: str | None = None) -> None:
+    """Invalidate cached EXIF entries for a specific path or all paths."""
+    if path is None:
+        _EXIF_CACHE.clear()
+        return
+    keys = [k for k in _EXIF_CACHE if k[0] == path]
+    for k in keys:
+        _EXIF_CACHE.pop(k, None)
+
+
+def _to_float(val: Any) -> float | None:
+    """Convert a Pillow IFDRational, tuple(num, den), or number to float."""
+    if val is None:
+        return None
+    try:
+        if isinstance(val, tuple) and len(val) == 2:
+            num, den = val
+            return float(num) / float(den) if den else None
+        return float(val)
+    except Exception:
+        return None
+
+
+def _dms_to_decimal(dms: Any, ref: str | None) -> float | None:
+    """Convert EXIF GPS DMS sequence + hemisphere ref to signed decimal degrees."""
+    if not dms or len(dms) < 3:
+        return None
+    d = _to_float(dms[0])
+    m = _to_float(dms[1])
+    s = _to_float(dms[2])
+    if d is None or m is None or s is None:
+        return None
+    dec = d + (m / 60.0) + (s / 3600.0)
+    if ref and str(ref).strip().upper() in ("S", "W"):
+        dec = -abs(dec)
+    return round(dec, 7)
+
+
+def format_dms(decimal_deg: float, is_lat: bool) -> str:
+    """Format decimal degrees as human-readable DMS string."""
+    hemi = ("N" if decimal_deg >= 0 else "S") if is_lat else ("E" if decimal_deg >= 0 else "W")
+    val = abs(decimal_deg)
+    deg = int(val)
+    rem = (val - deg) * 60.0
+    mins = int(rem)
+    secs = (rem - mins) * 60.0
+    return f"{deg}° {mins}' {secs:.2f}\" {hemi}"
+
+
+def osm_url(lat: float, lon: float) -> str:
+    """Return an OpenStreetMap URL centered on the coordinates."""
+    return f"https://www.openstreetmap.org/?mlat={lat:.6f}&mlon={lon:.6f}#map=16/{lat:.6f}/{lon:.6f}"
+
+
+def gmaps_url(lat: float, lon: float) -> str:
+    """Return a Google Maps URL for the coordinates."""
+    return f"https://www.google.com/maps/search/?api=1&query={lat:.6f},{lon:.6f}"
+
+
+def _clean_str(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, bytes):
+        return val.decode("utf-8", errors="ignore").strip("\x00 ").strip()
+    return str(val).strip("\x00 ").strip()
+
+
+def _parse_exif_datetime(dt_str: str) -> tuple[float | None, str]:
+    """Parse EXIF datetime 'YYYY:MM:DD HH:MM:SS' into timestamp and display string."""
+    s = _clean_str(dt_str)
+    if not s:
+        return None, ""
+    for fmt in ("%Y:%m:%d %H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y:%m:%d"):
+        try:
+            dt = datetime.strptime(s[:19], fmt)
+            return dt.timestamp(), dt.strftime("%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            continue
+    return None, s
+
+
+def extract_exif_fast(path: str, mtime_ns: int = 0) -> ExifInfo:
+    """Extract EXIF, dimensions, and GPS metadata from an image quickly using Pillow."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext not in IMAGE_EXTENSIONS:
+        return ExifInfo()
+
+    cache_key = (path, mtime_ns)
+    cached = _EXIF_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    info = ExifInfo()
+    try:
+        with Image.open(path) as img:
+            info.width, info.height = img.size
+            exif = img.getexif()
+            if exif and len(exif) > 0:
+                info.has_exif = True
+                base_tags = {ExifTags.TAGS.get(k, str(k)): v for k, v in exif.items()}
+                exif_ifd = exif.get_ifd(ExifTags.IFD.Exif)
+                if exif_ifd:
+                    for k, v in exif_ifd.items():
+                        base_tags[ExifTags.TAGS.get(k, str(k))] = v
+
+                info.camera_make = _clean_str(base_tags.get("Make"))
+                info.camera_model = _clean_str(base_tags.get("Model"))
+                info.lens_model = _clean_str(base_tags.get("LensModel"))
+                info.artist = _clean_str(base_tags.get("Artist"))
+                info.copyright = _clean_str(base_tags.get("Copyright"))
+                info.description = _clean_str(base_tags.get("ImageDescription"))
+
+                dt_raw = (
+                    base_tags.get("DateTimeOriginal")
+                    or base_tags.get("DateTimeDigitized")
+                    or base_tags.get("DateTime")
+                )
+                if dt_raw:
+                    ts, disp = _parse_exif_datetime(str(dt_raw))
+                    info.date_taken = ts
+                    info.date_taken_str = disp
+
+                iso_val = base_tags.get("ISOSpeedRatings") or base_tags.get("PhotographicSensitivity")
+                if iso_val is not None:
+                    info.iso = f"ISO {iso_val}"
+
+                fnum = _to_float(base_tags.get("FNumber"))
+                if fnum:
+                    info.aperture = f"f/{fnum:.1f}"
+
+                exp = _to_float(base_tags.get("ExposureTime"))
+                if exp:
+                    if exp >= 1.0:
+                        info.shutter_speed = f"{exp:.1f}s"
+                    elif exp > 0:
+                        info.shutter_speed = f"1/{round(1.0 / exp)}s"
+
+                fl = _to_float(base_tags.get("FocalLength"))
+                if fl:
+                    info.focal_length = f"{fl:.0f}mm"
+
+                # GPS IFD
+                gps_ifd = exif.get_ifd(ExifTags.IFD.GPSInfo)
+                if gps_ifd:
+                    gps_tags = {ExifTags.GPSTAGS.get(k, str(k)): v for k, v in gps_ifd.items()}
+                    lat = _dms_to_decimal(gps_tags.get("GPSLatitude"), gps_tags.get("GPSLatitudeRef"))
+                    lon = _dms_to_decimal(gps_tags.get("GPSLongitude"), gps_tags.get("GPSLongitudeRef"))
+                    if lat is not None and lon is not None:
+                        info.has_gps = True
+                        info.lat = lat
+                        info.lon = lon
+                    alt = _to_float(gps_tags.get("GPSAltitude"))
+                    if alt is not None:
+                        alt_ref = gps_tags.get("GPSAltitudeRef", 0)
+                        if alt_ref in (1, b"\x01"):
+                            alt = -abs(alt)
+                        info.altitude = round(alt, 1)
+
+                # Build clean raw_tags dict for Inspector
+                skip_keys = {"MakerNote", "UserComment", "PrintImageMatching", "GPSInfo"}
+                for k, v in base_tags.items():
+                    if str(k) in skip_keys:
+                        continue
+                    s_val = _clean_str(v)
+                    if s_val and len(s_val) <= 160:
+                        info.raw_tags[str(k)] = s_val
+    except Exception:
+        pass
+
+    if len(_EXIF_CACHE) >= _MAX_CACHE_ENTRIES:
+        _EXIF_CACHE.clear()
+    _EXIF_CACHE[cache_key] = info
+    return info
+
+
+def has_exiftool() -> bool:
+    """Return True if exiftool is available on PATH."""
+    return shutil.which("exiftool") is not None
+
+
+def strip_gps(paths: list[str], lang: str = "el") -> tuple[int, str]:
+    """Remove GPS metadata from the given image files using exiftool."""
+    if not paths:
+        return 0, t("no_files_selected", lang)
+    if not has_exiftool():
+        return 0, t("exiftool_missing", lang)
+
+    ok = 0
+    errors: list[str] = []
+    # Process in chunks to avoid command-line length limits
+    chunk_size = 50
+    for i in range(0, len(paths), chunk_size):
+        batch = paths[i : i + chunk_size]
+        res = subprocess.run(
+            ["exiftool", "-overwrite_original", "-gps:all=", *batch],
+            capture_output=True,
+            text=True,
+        )
+        for p in batch:
+            invalidate_exif_cache(p)
+        if res.returncode == 0:
+            ok += len(batch)
+        else:
+            errors.append(res.stderr.strip() or res.stdout.strip())
+    if errors:
+        return ok, t("partial_error", lang, ok=ok, total=len(paths), err=errors[0][:140])
+    return ok, t("gps_stripped_ok", lang, ok=ok)
+
+
+def strip_all_exif(paths: list[str], lang: str = "el") -> tuple[int, str]:
+    """Remove all EXIF/XMP/IPTC metadata (preserving orientation/ICC where possible) using exiftool."""
+    if not paths:
+        return 0, t("no_files_selected", lang)
+    if not has_exiftool():
+        return 0, t("exiftool_missing", lang)
+
+    ok = 0
+    errors: list[str] = []
+    chunk_size = 50
+    for i in range(0, len(paths), chunk_size):
+        batch = paths[i : i + chunk_size]
+        res = subprocess.run(
+            ["exiftool", "-overwrite_original", "-EXIF:all=", "-XMP:all=", "-IPTC:all=", *batch],
+            capture_output=True,
+            text=True,
+        )
+        for p in batch:
+            invalidate_exif_cache(p)
+        if res.returncode == 0:
+            ok += len(batch)
+        else:
+            errors.append(res.stderr.strip() or res.stdout.strip())
+    if errors:
+        return ok, t("partial_error", lang, ok=ok, total=len(paths), err=errors[0][:140])
+    return ok, t("exif_stripped_ok", lang, ok=ok)
+
+
+def update_exif_fields(
+    path: str,
+    date_taken: str | None = None,
+    artist: str | None = None,
+    copyright_text: str | None = None,
+    description: str | None = None,
+    lang: str = "el",
+) -> tuple[bool, str]:
+    """Update editable EXIF fields on a single image via exiftool."""
+    if not has_exiftool():
+        return False, t("exiftool_missing", lang)
+
+    args = ["exiftool", "-overwrite_original"]
+    if date_taken is not None:
+        val = date_taken.strip().replace("-", ":")
+        args.append(f"-DateTimeOriginal={val}")
+        args.append(f"-CreateDate={val}")
+    if artist is not None:
+        args.append(f"-Artist={artist.strip()}")
+    if copyright_text is not None:
+        args.append(f"-Copyright={copyright_text.strip()}")
+    if description is not None:
+        args.append(f"-ImageDescription={description.strip()}")
+
+    args.append(path)
+    res = subprocess.run(args, capture_output=True, text=True)
+    invalidate_exif_cache(path)
+    if res.returncode == 0:
+        return True, t("exif_updated_ok", lang)
+    return False, res.stderr.strip() or t("exif_update_fail", lang)

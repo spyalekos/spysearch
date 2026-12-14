@@ -1,0 +1,19 @@
+[project]
+name = "spysearch"
+version = "0.1.4"
+description = "Γρήγορη αναζήτηση αρχείων Linux (plocate) με μεγενθυνόμενες μικρογραφίες, flat προβολή φωτογραφιών και διαχείριση EXIF/GPS."
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "flet>=1.1.4",
+    "pillow>=13.0.0",
+    "pystray>=0.19.5",
+]
+
+[tool.flet]
+org = "gr.spyalekos"
+product = "SpySearch"
+company = "SpyAlekos"
+copyright = "Copyright (C) 2026 SpyAlekos"
+version = "0.1.4"
+build_number = 5
