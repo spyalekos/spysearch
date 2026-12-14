@@ -1,6 +1,6 @@
 """Version information for SpySearch."""
 
-__version__ = "0.1.4"
+__version__ = "0.1.5"
 __app_name__ = "SpySearch"
 __app_id__ = "gr.spyalekos.spysearch"
 __company__ = "SpyAlekos"
