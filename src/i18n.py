@@ -2,17 +2,12 @@
 
 from __future__ import annotations
 
-import json
 import os
-from pathlib import Path
 from typing import Literal
 
+from .settings import load_settings, save_settings
+
 LangType = Literal["el", "en"]
-
-
-def _settings_path() -> Path:
-    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
-    return Path(base) / "spysearch" / "settings.json"
 
 
 def load_language() -> LangType:
@@ -20,26 +15,12 @@ def load_language() -> LangType:
     env_lang = os.environ.get("SPYSEARCH_INIT_LANG", "").strip().lower()
     if env_lang in ("el", "en"):
         return env_lang  # type: ignore[return-value]
-    try:
-        sp = _settings_path()
-        if sp.exists():
-            data = json.loads(sp.read_text(encoding="utf-8"))
-            lang = str(data.get("lang", "el")).strip().lower()
-            if lang in ("el", "en"):
-                return lang  # type: ignore[return-value]
-    except Exception:
-        pass
-    return "el"
+    return load_settings()["lang"]  # type: ignore[return-value]
 
 
 def save_language(lang: LangType) -> None:
-    """Persist selected UI language to XDG config."""
-    try:
-        sp = _settings_path()
-        sp.parent.mkdir(parents=True, exist_ok=True)
-        sp.write_text(json.dumps({"lang": lang}, indent=2), encoding="utf-8")
-    except Exception:
-        pass
+    """Persist selected UI language to XDG config without overwriting other settings."""
+    save_settings({"lang": lang})
 
 
 TRANSLATIONS: dict[str, dict[str, str]] = {
@@ -93,6 +74,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "batch_select_first": "Επίλεξε πρώτα φωτογραφίες.",
         "empty_state": "Δεν βρέθηκαν αρχεία για αυτή την αναζήτηση.",
         "load_more": "Φόρτωση +{step} ({shown}/{total})",
+        "bg_loading_more": "Φόρτωση επόμενων...",
+        "bg_loading_thumbs": "Μικρογραφίες ({rem})...",
         "tip_zoom": "Tip: Alt + Ρόδα Ποντικιού για μεγέθυνση μικρογραφιών",
         "inspector_title": "Επιθεώρηση Αρχείου",
         "close_btn": "Κλείσιμο",
@@ -205,6 +188,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "batch_select_first": "Select photos first.",
         "empty_state": "No files found for this search.",
         "load_more": "Load +{step} ({shown}/{total})",
+        "bg_loading_more": "Loading more...",
+        "bg_loading_thumbs": "Thumbnails ({rem})...",
         "tip_zoom": "Tip: Alt + Mouse Wheel to resize thumbnails",
         "inspector_title": "File Inspector",
         "close_btn": "Close",

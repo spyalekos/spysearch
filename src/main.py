@@ -8,6 +8,7 @@ import os
 import sys
 import time
 import webbrowser
+from collections import deque
 from pathlib import Path
 
 import flet as ft
@@ -27,6 +28,7 @@ from src.exif_manager import (
     update_exif_fields,
 )
 from src.i18n import load_language, save_language, t
+from src.settings import load_settings, save_settings
 from src.search_engine import (
     CategoryType,
     FileEntry,
@@ -37,7 +39,12 @@ from src.search_engine import (
     search_files,
     sort_entries,
 )
-from src.thumb_cache import clear_thumbnail_cache, generate_thumbnail, get_cached_thumbnail
+from src.thumb_cache import (
+    clear_thumbnail_cache,
+    generate_thumbnail,
+    get_cached_thumbnail,
+    is_thumbnail_failed,
+)
 from src.tray_service import (
     TrayService,
     bring_window_to_front_x11,
@@ -74,24 +81,31 @@ GPS_FILTER_OPTIONS: list[tuple[GpsFilterType, str]] = [
 ]
 
 
-_THUMB_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=6)
+_THUMB_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=2)
 _x11_disp = None
+_x11_mod_cache: tuple[float, bool] = (0.0, False)
 
 
 def _is_alt_or_ctrl_pressed_x11() -> bool:
-    """Query live X11 modifier mask using a persistent Display connection."""
-    global _x11_disp
+    """Query live X11 modifier mask using a persistent Display connection (60ms cached)."""
+    global _x11_disp, _x11_mod_cache
     if sys.platform != "linux" or not os.environ.get("DISPLAY"):
         return False
+    now = time.monotonic()
+    if (now - _x11_mod_cache[0]) < 0.06:
+        return _x11_mod_cache[1]
     try:
         from Xlib import display
 
         if _x11_disp is None:
             _x11_disp = display.Display()
         mask = _x11_disp.screen().root.query_pointer().mask
-        return bool(mask & (0x08 | 0x04))
+        pressed = bool(mask & (0x08 | 0x04))
+        _x11_mod_cache = (now, pressed)
+        return pressed
     except Exception:
         _x11_disp = None
+        _x11_mod_cache = (now, False)
         return False
 
 
@@ -118,39 +132,47 @@ def _category_color(cat: str) -> str:
 
 
 async def main(page: ft.Page) -> None:
+    saved = load_settings()
+
     page.title = f"{__app_name__} v{__version__}"
     page.theme_mode = ft.ThemeMode.DARK
     page.bgcolor = "#0F141C"
     page.padding = 0
-    page.window.width = 1360
-    page.window.height = 860
+    page.window.width = saved["window_width"]
+    page.window.height = saved["window_height"]
     page.window.min_width = 960
     page.window.min_height = 640
+    if saved["window_maximized"]:
+        page.window.maximized = True
     page.window.prevent_close = True
 
     loop = asyncio.get_running_loop()
 
-    init_cat = os.environ.get("SPYSEARCH_INIT_CATEGORY", "all")
+    init_cat = os.environ.get("SPYSEARCH_INIT_CATEGORY", "").strip().lower()
     init_query = os.environ.get("SPYSEARCH_INIT_QUERY", "")
+    valid_cats = ("all", "image", "video", "audio", "document", "archive", "folder")
 
-    PAGE_SIZE = 60
+    PAGE_SIZE = 80
 
-    # Application state
+    # Application state (restored from persisted settings)
     state: dict = {
         "lang": load_language(),
         "query": init_query,
-        "category": init_cat if init_cat in ("all", "image", "video", "audio", "document", "archive", "folder") else "all",
-        "home_only": True,
-        "basename_only": False,
-        "include_hidden": False,
-        "limit": 400,
+        "category": init_cat if init_cat in valid_cats else saved["category"],
+        "home_only": saved["home_only"],
+        "basename_only": saved["basename_only"],
+        "include_hidden": saved["include_hidden"],
+        "limit": saved["limit"],
         "visible_count": PAGE_SIZE,
-        "gps_filter": "all",
+        "gps_filter": saved["gps_filter"],
         "camera_filter": "",
-        "sort_by": "mtime",
-        "sort_desc": True,
-        "view_mode": "grid",  # "grid" | "list"
-        "thumb_size": 170,
+        "sort_by": saved["sort_by"],
+        "sort_desc": saved["sort_desc"],
+        "view_mode": saved["view_mode"],  # "grid" | "list"
+        "thumb_size": saved["thumb_size"],
+        "window_width": saved["window_width"],
+        "window_height": saved["window_height"],
+        "window_maximized": saved["window_maximized"],
         "multi_select": False,
         "selected_paths": set(),
         "active_entry": None,
@@ -160,8 +182,19 @@ async def main(page: ft.Page) -> None:
         "search_seq": 0,
         "debounce_task": None,
         "thumb_task": None,
+        "save_debounce_task": None,
+        "load_more_task": None,
         "alt_or_ctrl_down": False,
         "last_url_open_ts": 0.0,
+        "last_load_more_ts": 0.0,
+        "user_busy_until": 0.0,
+        "last_tap_path": "",
+        "last_tap_ts": 0.0,
+        "last_open_path": "",
+        "last_open_ts": 0.0,
+        "inspector_task": None,
+        "is_loading_more": False,
+        "at_scroll_bottom": False,
         "window_hidden": False,
         "is_closing": False,
     }
@@ -190,6 +223,49 @@ async def main(page: ft.Page) -> None:
             )
         )
 
+    # --- Settings Persistence Helpers ---
+    def _collect_settings() -> dict:
+        if page.window.maximized is not None:
+            state["window_maximized"] = bool(page.window.maximized)
+        if not state["window_maximized"]:
+            try:
+                if page.window.width and float(page.window.width) >= 960:
+                    state["window_width"] = int(float(page.window.width))
+                if page.window.height and float(page.window.height) >= 640:
+                    state["window_height"] = int(float(page.window.height))
+            except Exception:
+                pass
+        return {
+            "lang": state["lang"],
+            "limit": int(state["limit"]),
+            "home_only": bool(state["home_only"]),
+            "basename_only": bool(state["basename_only"]),
+            "include_hidden": bool(state["include_hidden"]),
+            "category": state["category"],
+            "sort_by": state["sort_by"],
+            "sort_desc": bool(state["sort_desc"]),
+            "gps_filter": state["gps_filter"],
+            "view_mode": state["view_mode"],
+            "thumb_size": int(state["thumb_size"]),
+            "window_width": int(state["window_width"]),
+            "window_height": int(state["window_height"]),
+            "window_maximized": bool(state["window_maximized"]),
+        }
+
+    def _persist_settings_now() -> None:
+        save_settings(_collect_settings())
+
+    def _schedule_persist_settings(delay: float = 0.35) -> None:
+        if state["save_debounce_task"] and not state["save_debounce_task"].done():
+            state["save_debounce_task"].cancel()
+
+        async def _delayed_save() -> None:
+            await asyncio.sleep(delay)
+            if not state["is_closing"]:
+                _persist_settings_now()
+
+        state["save_debounce_task"] = page.run_task(_delayed_save)
+
     # --- Tray & Window Lifecycle ---
     def toggle_window() -> None:
         if state["is_closing"]:
@@ -208,7 +284,12 @@ async def main(page: ft.Page) -> None:
         if state["is_closing"]:
             return
         state["is_closing"] = True
+        _persist_settings_now()
         tray_service.stop()
+        if state["save_debounce_task"] and not state["save_debounce_task"].done():
+            state["save_debounce_task"].cancel()
+        if state["load_more_task"] and not state["load_more_task"].done():
+            state["load_more_task"].cancel()
         if state["debounce_task"] and not state["debounce_task"].done():
             state["debounce_task"].cancel()
         if state["thumb_task"] and not state["thumb_task"].done():
@@ -228,6 +309,22 @@ async def main(page: ft.Page) -> None:
     async def on_window_event(e: ft.WindowEvent) -> None:
         if e.type == ft.WindowEventType.CLOSE:
             await safe_exit_async()
+        elif e.type in (
+            ft.WindowEventType.RESIZED,
+            ft.WindowEventType.MAXIMIZE,
+            ft.WindowEventType.UNMAXIMIZE,
+        ):
+            if page.window.maximized is not None:
+                state["window_maximized"] = bool(page.window.maximized)
+            if not state["window_maximized"]:
+                try:
+                    if page.window.width and float(page.window.width) >= 960:
+                        state["window_width"] = int(float(page.window.width))
+                    if page.window.height and float(page.window.height) >= 640:
+                        state["window_height"] = int(float(page.window.height))
+                except Exception:
+                    pass
+            _schedule_persist_settings()
 
     page.window.on_event = on_window_event
 
@@ -247,7 +344,11 @@ async def main(page: ft.Page) -> None:
             side=ft.BorderSide(width=1, color=ft.Colors.BLUE_GREY_700),
         )
 
+    def _mark_user_activity(duration: float = 0.35) -> None:
+        state["user_busy_until"] = max(state["user_busy_until"], time.monotonic() + duration)
+
     def _on_search_change(e) -> None:
+        _mark_user_activity(0.35)
         val = e.data if isinstance(e.data, str) else (e.control.value or "")
         state["query"] = val
         schedule_search(immediate=False)
@@ -314,25 +415,25 @@ async def main(page: ft.Page) -> None:
 
     home_only_cb = ft.Checkbox(
         label=tr("home_only"),
-        value=True,
+        value=bool(state["home_only"]),
         on_change=lambda e: _on_filter_change("home_only", bool(e.control.value)),
     )
 
     basename_cb = ft.Checkbox(
         label=tr("basename_only"),
-        value=False,
+        value=bool(state["basename_only"]),
         on_change=lambda e: _on_filter_change("basename_only", bool(e.control.value)),
     )
 
     include_hidden_cb = ft.Checkbox(
         label=tr("include_hidden"),
-        value=False,
+        value=bool(state["include_hidden"]),
         on_change=lambda e: _on_filter_change("include_hidden", bool(e.control.value)),
     )
 
     sort_dropdown = ft.Dropdown(
         label=tr("sort_label"),
-        value="mtime",
+        value=state["sort_by"],
         width=165,
         dense=True,
         text_size=12,
@@ -343,14 +444,14 @@ async def main(page: ft.Page) -> None:
     )
 
     sort_dir_btn = ft.IconButton(
-        icon=ft.Icons.ARROW_DOWNWARD,
+        icon=ft.Icons.ARROW_DOWNWARD if state["sort_desc"] else ft.Icons.ARROW_UPWARD,
         tooltip=tr("sort_dir_tooltip"),
         on_click=lambda e: _toggle_sort_dir(),
     )
 
     gps_dropdown = ft.Dropdown(
         label=tr("gps_filter_label"),
-        value="all",
+        value=state["gps_filter"],
         width=155,
         dense=True,
         text_size=12,
@@ -363,8 +464,8 @@ async def main(page: ft.Page) -> None:
 
     limit_dropdown = ft.Dropdown(
         label=tr("limit_label"),
-        value="400",
-        width=105,
+        value=str(state["limit"]),
+        width=115,
         dense=True,
         text_size=12,
         bgcolor="#161D28",
@@ -374,6 +475,8 @@ async def main(page: ft.Page) -> None:
             ft.dropdown.Option("400", "400"),
             ft.dropdown.Option("1000", "1000"),
             ft.dropdown.Option("2500", "2500"),
+            ft.dropdown.Option("5000", "5000"),
+            ft.dropdown.Option("10000", "10000"),
         ],
         on_select=lambda e: _on_filter_change("limit", int(e.control.value or 400)),
     )
@@ -390,7 +493,7 @@ async def main(page: ft.Page) -> None:
     )
 
     view_toggle_btn = ft.IconButton(
-        icon=ft.Icons.VIEW_LIST,
+        icon=ft.Icons.VIEW_LIST if state["view_mode"] == "grid" else ft.Icons.GRID_VIEW,
         tooltip=tr("view_toggle_tooltip"),
         on_click=lambda e: _toggle_view_mode(),
     )
@@ -477,6 +580,7 @@ async def main(page: ft.Page) -> None:
     )
 
     def on_grid_scroll(e: ft.ScrollEvent) -> None:
+        _mark_user_activity(0.25)
         if not e.scroll_delta:
             return
         dy = e.scroll_delta.y
@@ -486,6 +590,8 @@ async def main(page: ft.Page) -> None:
         if is_mod:
             step = -20 if dy > 0 else 20
             set_zoom(state["thumb_size"] + step)
+        elif dy > 0 and state["at_scroll_bottom"]:
+            _maybe_trigger_load_more()
 
     results_gesture = ft.GestureDetector(
         expand=True,
@@ -507,7 +613,7 @@ async def main(page: ft.Page) -> None:
         content=inspector_content,
     )
 
-    def _build_inspector(entry: FileEntry | None) -> None:
+    def _build_inspector(entry: FileEntry | None, preloaded_preview: str | None = None) -> None:
         if entry is None:
             inspector_panel.visible = False
             inspector_panel.update()
@@ -519,9 +625,9 @@ async def main(page: ft.Page) -> None:
             exif = extract_exif_fast(entry.path, entry.mtime_ns, full_tags=True)
             entry.exif = exif
 
-        preview_src = get_cached_thumbnail(entry.path, entry.mtime_ns)
+        preview_src = preloaded_preview or get_cached_thumbnail(entry.path, entry.mtime_ns, entry.size)
         if not preview_src and entry.category == "image":
-            preview_src = generate_thumbnail(entry.path, entry.mtime_ns)
+            preview_src = generate_thumbnail(entry.path, entry.mtime_ns, entry.size)
 
         if preview_src:
             preview_widget: ft.Control = ft.Container(
@@ -899,6 +1005,45 @@ async def main(page: ft.Page) -> None:
         _update_batch_bar()
         _render_results()
 
+    def _open_entry_dedup(path: str) -> None:
+        if state["inspector_task"] and not state["inspector_task"].done():
+            state["inspector_task"].cancel()
+        now = time.monotonic()
+        if path == state["last_open_path"] and (now - state["last_open_ts"]) < 0.6:
+            return
+        state["last_open_path"] = path
+        state["last_open_ts"] = now
+        _mark_user_activity(0.5)
+        open_file_native(path)
+
+    async def _delayed_select_entry(entry: FileEntry) -> None:
+        await asyncio.sleep(0.24)
+        if state["is_closing"]:
+            return
+        if entry.category == "image":
+            if entry.exif is None or not entry.exif.raw_tags:
+                entry.exif = await asyncio.to_thread(extract_exif_fast, entry.path, entry.mtime_ns, True)
+            preview = get_cached_thumbnail(entry.path, entry.mtime_ns, entry.size)
+            if not preview:
+                preview = await asyncio.to_thread(generate_thumbnail, entry.path, entry.mtime_ns, entry.size)
+        else:
+            preview = None
+        state["active_entry"] = entry
+        _build_inspector(entry, preloaded_preview=preview)
+
+    def _on_card_tap(entry: FileEntry) -> None:
+        _mark_user_activity(0.35)
+        now = time.monotonic()
+        if entry.path == state["last_tap_path"] and (now - state["last_tap_ts"]) < 0.45:
+            state["last_tap_path"] = ""
+            _open_entry_dedup(entry.path)
+            return
+        state["last_tap_path"] = entry.path
+        state["last_tap_ts"] = now
+        if state["inspector_task"] and not state["inspector_task"].done():
+            state["inspector_task"].cancel()
+        state["inspector_task"] = page.run_task(_delayed_select_entry, entry)
+
     def _select_entry(entry: FileEntry | None) -> None:
         state["active_entry"] = entry
         _build_inspector(entry)
@@ -911,10 +1056,12 @@ async def main(page: ft.Page) -> None:
         _update_batch_bar()
 
     def set_zoom(new_size: int) -> None:
+        _mark_user_activity(0.35)
         clamped = max(88, min(360, int(new_size)))
         if clamped == state["thumb_size"]:
             return
         state["thumb_size"] = clamped
+        _schedule_persist_settings()
         zoom_slider.value = clamped
         zoom_label.value = f"{clamped}px"
         thumb_h = max(64, int(clamped * 0.78))
@@ -923,13 +1070,19 @@ async def main(page: ft.Page) -> None:
         zoom_slider.update()
         zoom_label.update()
         if state["view_mode"] == "grid" and state["active_grid"] is not None:
-            state["active_grid"].max_extent = clamped + 28
-            state["active_grid"].update()
+            grid = state["active_grid"]
+            for c in grid.controls:
+                c._isolated = False
+            grid.max_extent = clamped + 28
+            grid.update()
+            for c in grid.controls:
+                c._isolated = True
         else:
             _render_results()
 
     def _toggle_view_mode() -> None:
         state["view_mode"] = "list" if state["view_mode"] == "grid" else "grid"
+        _persist_settings_now()
         is_grid = state["view_mode"] == "grid"
         view_toggle_btn.icon = ft.Icons.VIEW_LIST if is_grid else ft.Icons.GRID_VIEW
         view_toggle_btn.update()
@@ -944,26 +1097,29 @@ async def main(page: ft.Page) -> None:
 
     def _toggle_sort_dir() -> None:
         state["sort_desc"] = not state["sort_desc"]
+        _persist_settings_now()
         sort_dir_btn.icon = ft.Icons.ARROW_DOWNWARD if state["sort_desc"] else ft.Icons.ARROW_UPWARD
         sort_dir_btn.update()
         if _can_resort_in_memory(state["sort_by"]):
             sort_entries(state["results"], state["sort_by"], bool(state["sort_desc"]))
             _render_results()
-            page.run_task(generate_thumbs_worker, state["results"][: state["visible_count"]], state["search_seq"])
+            _enqueue_thumbs(state["results"][: state["visible_count"]], state["search_seq"], reset=True)
         else:
             schedule_search(immediate=True)
 
     def _on_filter_change(key: str, value) -> None:
         state[key] = value
+        _persist_settings_now()
         if key == "sort_by" and _can_resort_in_memory(str(value)):
             sort_entries(state["results"], state["sort_by"], bool(state["sort_desc"]))
             _render_results()
-            page.run_task(generate_thumbs_worker, state["results"][: state["visible_count"]], state["search_seq"])
+            _enqueue_thumbs(state["results"][: state["visible_count"]], state["search_seq"], reset=True)
         else:
             schedule_search(immediate=True)
 
     def _select_category(cat: CategoryType) -> None:
         state["category"] = cat
+        _persist_settings_now()
         is_photo_mode = cat == "image"
         gps_dropdown.visible = is_photo_mode
         camera_field.visible = is_photo_mode
@@ -976,7 +1132,7 @@ async def main(page: ft.Page) -> None:
     # --- Rendering Results ---
     def _build_grid_card(entry: FileEntry) -> ft.Control:
         thumb_h = max(64, int(state["thumb_size"] * 0.78))
-        cached = get_cached_thumbnail(entry.path, entry.mtime_ns)
+        cached = get_cached_thumbnail(entry.path, entry.mtime_ns, entry.size)
         is_media = entry.category in ("image", "video")
         if cached:
             img_ctrl = ft.Image(
@@ -1091,22 +1247,21 @@ async def main(page: ft.Page) -> None:
             ],
         )
 
-        return ft.GestureDetector(
-            on_tap=lambda e, ent=entry: _select_entry(ent),
-            on_double_tap=lambda e, p=entry.path: open_file_native(p),
-            content=ft.Container(
-                bgcolor="#161E29",
-                border=ft.Border.all(width=1, color=ft.Colors.BLUE_GREY_800),
-                border_radius=10,
-                padding=ft.Padding.all(6),
-                tooltip=entry.path,
-                content=card_inner,
-            ),
+        card = ft.Container(
+            bgcolor="#161E29",
+            border=ft.Border.all(width=1, color=ft.Colors.BLUE_GREY_800),
+            border_radius=10,
+            padding=ft.Padding.all(6),
+            tooltip=entry.path,
+            on_click=lambda e, ent=entry: _on_card_tap(ent),
+            content=card_inner,
         )
+        card._isolated = True
+        return card
 
     def _build_list_row(entry: FileEntry) -> ft.Control:
         row_thumb_sz = max(36, min(128, state["thumb_size"] // 2))
-        cached = get_cached_thumbnail(entry.path, entry.mtime_ns)
+        cached = get_cached_thumbnail(entry.path, entry.mtime_ns, entry.size)
         if cached:
             img_ctrl = ft.Image(
                 src=cached,
@@ -1197,17 +1352,54 @@ async def main(page: ft.Page) -> None:
             ]
         )
 
-        return ft.GestureDetector(
-            on_tap=lambda e, ent=entry: _select_entry(ent),
-            on_double_tap=lambda e, p=entry.path: open_file_native(p),
-            content=ft.Container(
-                bgcolor="#161E29",
-                border=ft.Border.all(width=1, color=ft.Colors.BLUE_GREY_900),
-                border_radius=8,
-                padding=ft.Padding.symmetric(horizontal=10, vertical=6),
-                content=ft.Row(spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=row_controls),
-            ),
+        row_card = ft.Container(
+            bgcolor="#161E29",
+            border=ft.Border.all(width=1, color=ft.Colors.BLUE_GREY_900),
+            border_radius=8,
+            padding=ft.Padding.symmetric(horizontal=10, vertical=6),
+            on_click=lambda e, ent=entry: _on_card_tap(ent),
+            content=ft.Row(spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=row_controls),
         )
+        row_card._isolated = True
+        return row_card
+
+    def _update_status_counts() -> None:
+        total = len(state["results"])
+        q = state["query"].strip()
+        mode_lbl = tr("status_mode_photos") if state["category"] == "image" else tr("status_mode_all")
+        q_part = tr("status_query_part", q=q) if q else ""
+        shown = min(total, state["visible_count"])
+        status_text.value = tr("status_counts", mode=mode_lbl, q_part=q_part, shown=shown, total=total)
+        status_text.update()
+
+    def _maybe_trigger_load_more(force: bool = False) -> None:
+        if state["is_closing"] or state["is_loading_more"]:
+            return
+        if state["visible_count"] >= len(state["results"]):
+            return
+        now = time.monotonic()
+        if not force and (now - state["last_load_more_ts"]) < 0.15:
+            return
+        state["last_load_more_ts"] = now
+        state["load_more_task"] = page.run_task(_load_more_async)
+
+    def _on_results_scroll(e: ft.OnScrollEvent) -> None:
+        _mark_user_activity(0.25)
+        pixels = float(e.pixels or 0)
+        max_ext = float(e.max_scroll_extent or 0)
+        overscroll = float(e.overscroll or 0)
+        ev_type = str(getattr(e, "event_type", "") or "").lower()
+        near_bottom = (max_ext > 0 and pixels >= max_ext - 420) or overscroll > 0 or ev_type == "overscroll"
+        state["at_scroll_bottom"] = near_bottom
+        if near_bottom:
+            _maybe_trigger_load_more()
+
+    load_more_text = ft.Text(tr("load_more", step=PAGE_SIZE, shown=0, total=0), size=11)
+    load_more_btn = ft.OutlinedButton(
+        content=load_more_text,
+        visible=False,
+        on_click=lambda e: _maybe_trigger_load_more(force=True),
+    )
 
     def _update_load_more_btn() -> None:
         total = len(state["results"])
@@ -1216,35 +1408,71 @@ async def main(page: ft.Page) -> None:
         load_more_btn.visible = rem > 0
         if rem > 0:
             step = min(PAGE_SIZE, rem)
-            load_more_btn.content = ft.Text(tr("load_more", step=step, shown=shown, total=total), size=11)
+            load_more_text.value = tr("load_more", step=step, shown=shown, total=total)
         load_more_btn.update()
 
-    def _load_more_results(e) -> None:
+    def _set_bg_activity(active: bool, label: str = "") -> None:
+        if state["is_closing"] or state["window_hidden"]:
+            return
+        changed = (bg_activity_row.visible != active) or (bg_activity_text.value != label)
+        if not changed:
+            return
+        bg_activity_row.visible = active
+        bg_activity_text.value = label
+        try:
+            bg_activity_row.update()
+        except Exception:
+            pass
+
+    async def _load_more_async() -> None:
+        if state["is_closing"] or state["is_loading_more"]:
+            return
+        expected_seq = state["search_seq"]
         entries: list[FileEntry] = state["results"]
         old_cnt = state["visible_count"]
         new_cnt = min(len(entries), old_cnt + PAGE_SIZE)
         if new_cnt <= old_cnt:
             return
-        state["visible_count"] = new_cnt
-        new_slice = entries[old_cnt:new_cnt]
-        if state["view_mode"] == "grid" and state["active_grid"] is not None:
-            state["active_grid"].controls.extend([_build_grid_card(ent) for ent in new_slice])
-            state["active_grid"].update()
-        elif state["active_list"] is not None:
-            state["active_list"].controls.extend([_build_list_row(ent) for ent in new_slice])
-            state["active_list"].update()
-        _update_load_more_btn()
-        page.run_task(generate_thumbs_worker, new_slice, state["search_seq"])
+        state["is_loading_more"] = True
+        _set_bg_activity(True, tr("bg_loading_more"))
+        try:
+            await asyncio.sleep(0)
+            if expected_seq != state["search_seq"] or state["is_closing"]:
+                return
+            new_slice = entries[old_cnt:new_cnt]
+            state["visible_count"] = new_cnt
+            if state["view_mode"] == "grid" and state["active_grid"] is not None:
+                state["active_grid"].controls.extend([_build_grid_card(ent) for ent in new_slice])
+                state["active_grid"].update()
+            elif state["active_list"] is not None:
+                state["active_list"].controls.extend([_build_list_row(ent) for ent in new_slice])
+                state["active_list"].update()
+            state["at_scroll_bottom"] = False
+            _update_load_more_btn()
+            _update_status_counts()
+            _enqueue_thumbs(new_slice, expected_seq, reset=False)
+        except Exception as exc:
+            print(f"[SpySearch] load_more error: {exc}", file=sys.stderr, flush=True)
+        finally:
+            state["is_loading_more"] = False
+            if not thumb_queue:
+                _set_bg_activity(False)
 
-    load_more_btn = ft.OutlinedButton(
-        content=ft.Text("Φόρτωση +60", size=11),
+    bg_activity_text = ft.Text("", size=11, color=ft.Colors.BLUE_300)
+    bg_activity_row = ft.Row(
+        spacing=6,
         visible=False,
-        on_click=_load_more_results,
+        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        controls=[
+            ft.ProgressRing(width=14, height=14, stroke_width=2, color=ft.Colors.BLUE_300),
+            bg_activity_text,
+        ],
     )
 
     def _render_results() -> None:
         thumb_controls.clear()
         thumb_containers.clear()
+        state["at_scroll_bottom"] = False
         entries: list[FileEntry] = state["results"]
         visible_entries = entries[: state["visible_count"]]
         if not visible_entries:
@@ -1258,6 +1486,8 @@ async def main(page: ft.Page) -> None:
                 spacing=10,
                 run_spacing=10,
                 padding=ft.Padding.all(10),
+                scroll_interval=120,
+                on_scroll=_on_results_scroll,
                 controls=[_build_grid_card(ent) for ent in visible_entries],
             )
             state["active_grid"] = grid
@@ -1267,6 +1497,8 @@ async def main(page: ft.Page) -> None:
             lv = ft.ListView(
                 spacing=4,
                 padding=ft.Padding.all(8),
+                scroll_interval=120,
+                on_scroll=_on_results_scroll,
                 controls=[_build_list_row(ent) for ent in visible_entries],
             )
             state["active_list"] = lv
@@ -1275,34 +1507,78 @@ async def main(page: ft.Page) -> None:
         results_host.update()
         _update_load_more_btn()
 
-    # --- Async Search & Thumbnail Workers (parallel + flet-desktop-repaint compliant) ---
-    async def generate_thumbs_worker(entries: list[FileEntry], seq: int) -> None:
-        media_entries = [
-            e for e in entries
-            if e.category in ("image", "video") and not get_cached_thumbnail(e.path, e.mtime_ns)
-        ]
-        if not media_entries:
-            return
-        batch_size = 6
-        for i in range(0, len(media_entries), batch_size):
-            if seq != state["search_seq"] or state["is_closing"]:
-                return
-            batch = media_entries[i : i + batch_size]
-            paths = await asyncio.gather(
-                *[loop.run_in_executor(_THUMB_POOL, generate_thumbnail, ent.path, ent.mtime_ns) for ent in batch]
-            )
-            if seq != state["search_seq"] or state["is_closing"]:
-                return
-            for ent, tp in zip(batch, paths):
-                if tp and ent.path in thumb_controls:
-                    for img_ctrl in thumb_controls[ent.path]:
-                        img_ctrl.src = tp
-                        img_ctrl.visible = True
-                        try:
-                            img_ctrl.update()
-                        except Exception:
-                            pass
-            await asyncio.sleep(0.01)
+    # --- Low-Priority Serialized Thumbnail Queue (yields immediately to user input) ---
+    thumb_queue: deque[tuple[FileEntry, int]] = deque()
+    thumb_wake = asyncio.Event()
+
+    def _enqueue_thumbs(entries: list[FileEntry], seq: int, reset: bool = False) -> None:
+        if reset:
+            thumb_queue.clear()
+        for e in entries:
+            if (
+                e.category in ("image", "video")
+                and not get_cached_thumbnail(e.path, e.mtime_ns, e.size)
+                and not is_thumbnail_failed(e.path, e.mtime_ns)
+            ):
+                thumb_queue.append((e, seq))
+        if thumb_queue:
+            _set_bg_activity(True, tr("bg_loading_thumbs", rem=len(thumb_queue)))
+            thumb_wake.set()
+        elif not state["is_loading_more"]:
+            _set_bg_activity(False)
+
+    async def _thumb_queue_worker() -> None:
+        while not state["is_closing"]:
+            if not thumb_queue:
+                if not state["is_loading_more"]:
+                    _set_bg_activity(False)
+                thumb_wake.clear()
+                await thumb_wake.wait()
+                continue
+            if time.monotonic() < state["user_busy_until"]:
+                await asyncio.sleep(0.12)
+                continue
+
+            batch: list[tuple[FileEntry, int]] = []
+            while thumb_queue and len(batch) < 2:
+                ent, seq = thumb_queue.popleft()
+                if (
+                    seq == state["search_seq"]
+                    and not get_cached_thumbnail(ent.path, ent.mtime_ns, ent.size)
+                    and not is_thumbnail_failed(ent.path, ent.mtime_ns)
+                ):
+                    batch.append((ent, seq))
+            if not batch:
+                continue
+
+            _set_bg_activity(True, tr("bg_loading_thumbs", rem=len(thumb_queue) + len(batch)))
+            pending = {
+                asyncio.ensure_future(loop.run_in_executor(_THUMB_POOL, generate_thumbnail, ent.path, ent.mtime_ns, ent.size)): (ent, seq)
+                for ent, seq in batch
+            }
+            while pending:
+                if state["is_closing"]:
+                    return
+                done, _ = await asyncio.wait(pending.keys(), return_when=asyncio.FIRST_COMPLETED)
+                if time.monotonic() < state["user_busy_until"]:
+                    await asyncio.sleep(0.10)
+                for fut in done:
+                    ent, seq = pending.pop(fut)
+                    try:
+                        tp = fut.result()
+                    except Exception:
+                        tp = None
+                    if seq != state["search_seq"] or state["is_closing"]:
+                        continue
+                    if tp and ent.path in thumb_controls:
+                        for img_ctrl in thumb_controls[ent.path]:
+                            img_ctrl.src = tp
+                            img_ctrl.visible = True
+                            try:
+                                img_ctrl.update()
+                            except Exception:
+                                pass
+            await asyncio.sleep(0.02)
 
     async def execute_search(seq: int) -> None:
         if state["window_hidden"] or state["is_closing"]:
@@ -1334,6 +1610,9 @@ async def main(page: ft.Page) -> None:
         if seq != state["search_seq"] or state["is_closing"]:
             return
 
+        if state["load_more_task"] and not state["load_more_task"].done():
+            state["load_more_task"].cancel()
+        state["is_loading_more"] = False
         state["results"] = entries
         state["visible_count"] = PAGE_SIZE
         progress_ring.visible = False
@@ -1350,9 +1629,7 @@ async def main(page: ft.Page) -> None:
         status_text.update()
         await asyncio.sleep(0.01)
 
-        if state["thumb_task"] and not state["thumb_task"].done():
-            state["thumb_task"].cancel()
-        state["thumb_task"] = page.run_task(generate_thumbs_worker, entries[: state["visible_count"]], seq)
+        _enqueue_thumbs(entries[: state["visible_count"]], seq, reset=True)
 
     def schedule_search(immediate: bool = False) -> None:
         state["search_seq"] += 1
@@ -1402,6 +1679,10 @@ async def main(page: ft.Page) -> None:
         help_btn.tooltip = tr("help_tooltip")
         tray_btn.tooltip = tr("tray_tooltip")
         exit_btn.tooltip = tr("exit_tooltip")
+        tray_menu_item.content = ft.Text(tr("tray_tooltip"))
+        help_menu_item.content = ft.Text(tr("help_tooltip"))
+        exit_menu_item.content = ft.Text(tr("exit_tooltip"))
+        tray_service.set_language(state["lang"])
 
         batch_count_text.value = tr("batch_selected", cnt=len(state["selected_paths"]))
         batch_strip_gps_btn.content = ft.Text(tr("batch_strip_gps"))
@@ -1430,7 +1711,7 @@ async def main(page: ft.Page) -> None:
 
     def _toggle_language(e) -> None:
         state["lang"] = "en" if state["lang"] == "el" else "el"
-        save_language(state["lang"])
+        _persist_settings_now()
         _apply_language()
 
     lang_btn = ft.OutlinedButton(
@@ -1455,6 +1736,32 @@ async def main(page: ft.Page) -> None:
         on_click=lambda e: trigger_exit(),
     )
 
+    tray_menu_item = ft.PopupMenuItem(
+        content=ft.Text(tr("tray_tooltip")),
+        icon=ft.Icons.MINIMIZE,
+        on_click=lambda e: toggle_window(),
+    )
+    help_menu_item = ft.PopupMenuItem(
+        content=ft.Text(tr("help_tooltip")),
+        icon=ft.Icons.HELP_OUTLINE,
+        on_click=lambda e: _open_help_dialog(),
+    )
+    exit_menu_item = ft.PopupMenuItem(
+        content=ft.Text(tr("exit_tooltip")),
+        icon=ft.Icons.POWER_SETTINGS_NEW,
+        on_click=lambda e: trigger_exit(),
+    )
+    app_menu_btn = ft.PopupMenuButton(
+        icon=ft.Icon(ft.Icons.IMAGE_SEARCH, color=ft.Colors.BLUE_400, size=26),
+        tooltip=__app_name__,
+        items=[
+            tray_menu_item,
+            help_menu_item,
+            ft.PopupMenuItem(),
+            exit_menu_item,
+        ],
+    )
+
     top_bar = ft.Container(
         bgcolor="#141B24",
         padding=ft.Padding.symmetric(horizontal=14, vertical=10),
@@ -1466,7 +1773,7 @@ async def main(page: ft.Page) -> None:
                     spacing=8,
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     controls=[
-                        ft.Icon(ft.Icons.IMAGE_SEARCH, color=ft.Colors.BLUE_400, size=26),
+                        app_menu_btn,
                         ft.Text(__app_name__, size=17, weight=ft.FontWeight.BOLD),
                         search_field,
                         search_btn,
@@ -1519,6 +1826,7 @@ async def main(page: ft.Page) -> None:
                 progress_ring,
                 status_text,
                 load_more_btn,
+                bg_activity_row,
                 ft.Container(expand=True),
                 tip_text,
             ],
@@ -1562,31 +1870,47 @@ async def main(page: ft.Page) -> None:
             status_text.value = tr("status_counts", mode=tr("status_mode_all"), q_part="", shown=shown, total=len(init_entries))
             visible_entries = init_entries[:PAGE_SIZE]
             if visible_entries:
-                grid = ft.GridView(
-                    max_extent=state["thumb_size"] + 28,
-                    child_aspect_ratio=0.82,
-                    spacing=10,
-                    run_spacing=10,
-                    padding=ft.Padding.all(10),
-                    controls=[_build_grid_card(ent) for ent in visible_entries],
-                )
-                state["active_grid"] = grid
-                results_host.content = grid
+                if state["view_mode"] == "grid":
+                    grid = ft.GridView(
+                        max_extent=state["thumb_size"] + 28,
+                        child_aspect_ratio=0.82,
+                        spacing=10,
+                        run_spacing=10,
+                        padding=ft.Padding.all(10),
+                        scroll_interval=120,
+                        on_scroll=_on_results_scroll,
+                        controls=[_build_grid_card(ent) for ent in visible_entries],
+                    )
+                    state["active_grid"] = grid
+                    state["active_list"] = None
+                    results_host.content = grid
+                else:
+                    lv = ft.ListView(
+                        spacing=4,
+                        padding=ft.Padding.all(8),
+                        scroll_interval=120,
+                        on_scroll=_on_results_scroll,
+                        controls=[_build_list_row(ent) for ent in visible_entries],
+                    )
+                    state["active_list"] = lv
+                    state["active_grid"] = None
+                    results_host.content = lv
             rem = len(init_entries) - shown
             if rem > 0:
                 load_more_btn.visible = True
-                load_more_btn.content = ft.Text(tr("load_more", step=min(PAGE_SIZE, rem), shown=shown, total=len(init_entries)), size=11)
+                load_more_text.value = tr("load_more", step=min(PAGE_SIZE, rem), shown=shown, total=len(init_entries))
             preloaded = True
 
     page.add(main_layout)
     page.window.visible = True
     page.update()
 
-    # Defer tray startup until after first frame is visible
+    # Defer tray startup & background thumbnail worker until after first frame is visible
     tray_service.start()
+    state["thumb_task"] = page.run_task(_thumb_queue_worker)
 
     if preloaded:
-        state["thumb_task"] = page.run_task(generate_thumbs_worker, state["results"][:PAGE_SIZE], state["search_seq"])
+        _enqueue_thumbs(state["results"][:PAGE_SIZE], state["search_seq"], reset=True)
     else:
         schedule_search(immediate=True)
 

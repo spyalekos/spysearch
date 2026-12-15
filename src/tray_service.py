@@ -12,6 +12,7 @@ import sys
 import threading
 from typing import Callable
 
+from .exif_manager import IMAGE_EXTENSIONS
 from .i18n import t
 
 
@@ -125,12 +126,17 @@ def open_url_native(url: str) -> None:
 
 
 def open_file_native(path: str) -> None:
-    """Open a file with the system default application."""
+    """Open a file with feh (for images if installed) or system default application."""
     if sys.platform == "win32":
         os.startfile(path)  # type: ignore[attr-defined]
     else:
+        ext = os.path.splitext(path)[1].lower()
+        if ext in IMAGE_EXTENSIONS and shutil.which("feh") is not None:
+            cmd = ["feh", "--scale-down", "--auto-zoom", path]
+        else:
+            cmd = ["xdg-open", path]
         subprocess.Popen(
-            ["xdg-open", path],
+            cmd,
             env=_clean_subprocess_env(),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -199,8 +205,70 @@ def terminate_process_tree() -> None:
         os._exit(0)
 
 
+_GTK_TRAY_SCRIPT = """
+import sys, threading
+import gi
+gi.require_version('Gtk', '3.0')
+from gi.repository import GLib, Gtk
+
+icon_png, toggle_lbl, exit_lbl = sys.argv[1], sys.argv[2], sys.argv[3]
+menu = Gtk.Menu()
+toggle_item = Gtk.MenuItem(label=toggle_lbl)
+toggle_item.connect('activate', lambda *a: print('toggle', flush=True))
+exit_item = Gtk.MenuItem(label=exit_lbl)
+exit_item.connect('activate', lambda *a: print('exit', flush=True))
+menu.append(toggle_item)
+menu.append(Gtk.SeparatorMenuItem())
+menu.append(exit_item)
+menu.show_all()
+
+use_xapp = False
+try:
+    gi.require_version('XApp', '1.0')
+    from gi.repository import XApp
+    si = XApp.StatusIcon()
+    si.set_icon_name(icon_png)
+    si.set_tooltip_text('SpySearch')
+    si.set_secondary_menu(menu)
+    si.connect('activate', lambda *a: print('toggle', flush=True))
+    use_xapp = True
+except Exception:
+    pass
+
+if not use_xapp:
+    si = Gtk.StatusIcon.new_from_file(icon_png)
+    si.set_tooltip_text('SpySearch')
+    si.connect('activate', lambda *a: print('toggle', flush=True))
+    si.connect('popup-menu', lambda s, b, t: menu.popup(None, None, None, None, b, t))
+
+def _stdin_loop():
+    for raw in sys.stdin:
+        line = raw.strip()
+        if line == 'quit':
+            break
+        if line.startswith('labels:') and '|' in line:
+            t_lbl, e_lbl = line[7:].split('|', 1)
+            GLib.idle_add(toggle_item.set_label, t_lbl)
+            GLib.idle_add(exit_item.set_label, e_lbl)
+    GLib.idle_add(Gtk.main_quit)
+
+threading.Thread(target=_stdin_loop, daemon=True).start()
+Gtk.main()
+"""
+
+
+def _save_tray_icon_png() -> str:
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+    cache_dir = os.path.join(base, "spysearch")
+    os.makedirs(cache_dir, exist_ok=True)
+    icon_path = os.path.join(cache_dir, "tray_icon.png")
+    if not os.path.isfile(icon_path):
+        create_tray_icon_image().save(icon_path, format="PNG")
+    return icon_path
+
+
 class TrayService:
-    """Manages the pystray background icon and menu actions."""
+    """Manages the system tray icon (native XApp/GTK menu on Linux, pystray fallback)."""
 
     def __init__(
         self,
@@ -214,11 +282,48 @@ class TrayService:
         self._loop = loop
         self._lang = lang
         self._icon = None
+        self._proc: subprocess.Popen | None = None
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
         if self._thread is not None:
             return
+
+        if sys.platform.startswith("linux") and os.path.isfile("/usr/bin/python3"):
+            try:
+                icon_png = _save_tray_icon_png()
+                proc = subprocess.Popen(
+                    [
+                        "/usr/bin/python3",
+                        "-u",
+                        "-c",
+                        _GTK_TRAY_SCRIPT,
+                        icon_png,
+                        t("tray_toggle", self._lang),
+                        t("tray_exit", self._lang),
+                    ],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    env=_clean_subprocess_env(),
+                )
+                self._proc = proc
+
+                def _read_gtk() -> None:
+                    if proc.stdout:
+                        for line in proc.stdout:
+                            cmd = line.strip()
+                            if cmd == "toggle":
+                                self._dispatch(self._on_toggle)
+                            elif cmd == "exit":
+                                self._dispatch(self._on_exit)
+
+                self._thread = threading.Thread(target=_read_gtk, daemon=True)
+                self._thread.start()
+                return
+            except Exception:
+                self._proc = None
 
         def _run() -> None:
             try:
@@ -241,6 +346,15 @@ class TrayService:
         self._thread = threading.Thread(target=_run, daemon=True)
         self._thread.start()
 
+    def set_language(self, lang: str) -> None:
+        self._lang = lang
+        if self._proc is not None and self._proc.poll() is None and self._proc.stdin is not None:
+            try:
+                self._proc.stdin.write(f"labels:{t('tray_toggle', lang)}|{t('tray_exit', lang)}\n")
+                self._proc.stdin.flush()
+            except Exception:
+                pass
+
     def _dispatch(self, fn: Callable[[], None]) -> None:
         if self._loop and not self._loop.is_closed():
             self._loop.call_soon_threadsafe(fn)
@@ -254,6 +368,20 @@ class TrayService:
         self._dispatch(self._on_exit)
 
     def stop(self) -> None:
+        if self._proc is not None:
+            proc = self._proc
+            self._proc = None
+            try:
+                if proc.stdin:
+                    proc.stdin.write("quit\n")
+                    proc.stdin.flush()
+                    proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                proc.terminate()
+            except Exception:
+                pass
         if self._icon is not None:
             icon = self._icon
             self._icon = None

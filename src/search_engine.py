@@ -226,16 +226,16 @@ def search_files(
 
     # Smarter raw_limit: plocate --regex already filters by extension & non-hidden prefix
     if not query.strip() and category != "all":
-        raw_limit = max(limit * 8, 6000) if need_exif else max(limit * 4, 2000)
+        raw_limit = max(limit * 4, 6000) if need_exif else max(limit * 2, 2000)
     elif category != "all" or not include_hidden or home_only or gps_filter != "all":
-        raw_limit = max(limit * 20, 15000)
+        raw_limit = max(limit * 5, 15000)
     else:
         raw_limit = limit
 
     cmd = _build_plocate_cmd(query, category, home_only, basename_only, raw_limit, include_hidden)
 
     try:
-        res = subprocess.run(cmd, capture_output=True, timeout=15)
+        res = subprocess.run(cmd, capture_output=True, timeout=25)
     except subprocess.TimeoutExpired:
         return [], t("search_timeout", lang)
     except Exception as exc:
