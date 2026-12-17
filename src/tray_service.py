@@ -194,12 +194,22 @@ def terminate_process_tree() -> None:
         )
         os._exit(0)
     else:
+        my_pid = os.getpid()
         try:
-            subprocess.run(
-                ["pkill", "-9", "-P", str(os.getpid())],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+            with os.scandir("/proc") as it:
+                for de in it:
+                    if not de.name.isdigit():
+                        continue
+                    cpid = int(de.name)
+                    if cpid == my_pid:
+                        continue
+                    try:
+                        with open(f"/proc/{cpid}/stat", "rb") as f:
+                            parts = f.read().rsplit(b")", 1)[1].split()
+                            if int(parts[1]) == my_pid:
+                                os.kill(cpid, signal.SIGKILL)
+                    except Exception:
+                        pass
         except Exception:
             pass
         os._exit(0)
@@ -373,13 +383,11 @@ class TrayService:
             self._proc = None
             try:
                 if proc.stdin:
-                    proc.stdin.write("quit\n")
-                    proc.stdin.flush()
                     proc.stdin.close()
             except Exception:
                 pass
             try:
-                proc.terminate()
+                proc.kill()
             except Exception:
                 pass
         if self._icon is not None:

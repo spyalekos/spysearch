@@ -27,6 +27,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     "el": {
         "status_ready": "Έτοιμο • Βάση plocate",
         "status_searching": "Αναζήτηση στη βάση plocate...",
+        "status_min_chars": "Πληκτρολόγησε τουλάχιστον 2 χαρακτήρες για αναζήτηση...",
         "status_mode_photos": "Flat Φωτογραφίες",
         "status_mode_all": "Αποτελέσματα",
         "status_query_part": " για «{q}»",
@@ -58,6 +59,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "gps_with": "Μόνο με GPS",
         "gps_without": "Χωρίς GPS",
         "limit_label": "Όριο",
+        "min_size_label": "Ελάχ. Μέγεθος",
+        "min_size_all": "Όλα",
         "zoom_tooltip": "Μέγεθος μικρογραφιών (ή Alt + Ρόδα Ποντικιού)",
         "view_toggle_tooltip": "Εναλλαγή Πλέγματος / Λίστας",
         "multi_select_tooltip": "Επιλογή πολλών αρχείων (Batch EXIF/GPS)",
@@ -141,6 +144,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     "en": {
         "status_ready": "Ready • plocate database",
         "status_searching": "Searching plocate database...",
+        "status_min_chars": "Type at least 2 characters to search...",
         "status_mode_photos": "Flat Photos",
         "status_mode_all": "Results",
         "status_query_part": " for «{q}»",
@@ -172,6 +176,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "gps_with": "With GPS only",
         "gps_without": "Without GPS",
         "limit_label": "Limit",
+        "min_size_label": "Min Size",
+        "min_size_all": "All",
         "zoom_tooltip": "Thumbnail size (or Alt + Mouse Wheel)",
         "view_toggle_tooltip": "Toggle Grid / List view",
         "multi_select_tooltip": "Multi-select files (Batch EXIF/GPS)",

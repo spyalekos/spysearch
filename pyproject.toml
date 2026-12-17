@@ -1,6 +1,6 @@
 [project]
 name = "spysearch"
-version = "0.2.2"
+version = "0.2.4"
 description = "Γρήγορη αναζήτηση αρχείων Linux (plocate) με μεγενθυνόμενες μικρογραφίες, flat προβολή φωτογραφιών και διαχείριση EXIF/GPS."
 readme = "README.md"
 requires-python = ">=3.14"
@@ -16,8 +16,8 @@ org = "gr.spyalekos"
 product = "SpySearch"
 company = "SpyAlekos"
 copyright = "Copyright (C) 2026 SpyAlekos"
-version = "0.2.2"
-build_number = 13
+version = "0.2.4"
+build_number = 15
 
 [dependency-groups]
 dev = [

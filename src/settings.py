@@ -13,10 +13,12 @@ VALID_SORT_BY = ("mtime", "date_taken", "ctime", "size", "name", "path")
 VALID_GPS_FILTERS = ("all", "with_gps", "without_gps")
 VALID_VIEW_MODES = ("grid", "list")
 VALID_LIMITS = (200, 400, 1000, 2500, 5000, 10000)
+VALID_MIN_SIZES_KB = (0, 50, 200, 500, 1024, 5120, 10240, 51200, 102400)
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "lang": "el",
     "limit": 400,
+    "min_size_kb": 0,
     "home_only": True,
     "basename_only": False,
     "include_hidden": False,
@@ -71,6 +73,13 @@ def sanitize_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
         lim = int(raw.get("limit", out["limit"]))
         if lim in VALID_LIMITS:
             out["limit"] = lim
+    except (TypeError, ValueError):
+        pass
+
+    try:
+        ms = int(raw.get("min_size_kb", out["min_size_kb"]))
+        if ms in VALID_MIN_SIZES_KB:
+            out["min_size_kb"] = ms
     except (TypeError, ValueError):
         pass
 

@@ -37,6 +37,7 @@ from src.search_engine import (
     format_size,
     format_ts,
     search_files,
+    search_files_async,
     sort_entries,
 )
 from src.thumb_cache import (
@@ -78,6 +79,18 @@ GPS_FILTER_OPTIONS: list[tuple[GpsFilterType, str]] = [
     ("all", "gps_all"),
     ("with_gps", "gps_with"),
     ("without_gps", "gps_without"),
+]
+
+MIN_SIZE_OPTIONS: list[tuple[int, str]] = [
+    (0, "min_size_all"),
+    (50, "> 50 KB"),
+    (200, "> 200 KB"),
+    (500, "> 500 KB"),
+    (1024, "> 1 MB"),
+    (5120, "> 5 MB"),
+    (10240, "> 10 MB"),
+    (51200, "> 50 MB"),
+    (102400, "> 100 MB"),
 ]
 
 
@@ -163,6 +176,7 @@ async def main(page: ft.Page) -> None:
         "basename_only": saved["basename_only"],
         "include_hidden": saved["include_hidden"],
         "limit": saved["limit"],
+        "min_size_kb": saved["min_size_kb"],
         "visible_count": PAGE_SIZE,
         "gps_filter": saved["gps_filter"],
         "camera_filter": "",
@@ -238,6 +252,7 @@ async def main(page: ft.Page) -> None:
         return {
             "lang": state["lang"],
             "limit": int(state["limit"]),
+            "min_size_kb": int(state["min_size_kb"]),
             "home_only": bool(state["home_only"]),
             "basename_only": bool(state["basename_only"]),
             "include_hidden": bool(state["include_hidden"]),
@@ -284,19 +299,20 @@ async def main(page: ft.Page) -> None:
         if state["is_closing"]:
             return
         state["is_closing"] = True
+        try:
+            page.window.visible = False
+            page.window.prevent_close = False
+            page.update()
+        except Exception:
+            pass
         _persist_settings_now()
         tray_service.stop()
-        if state["save_debounce_task"] and not state["save_debounce_task"].done():
-            state["save_debounce_task"].cancel()
-        if state["load_more_task"] and not state["load_more_task"].done():
-            state["load_more_task"].cancel()
-        if state["debounce_task"] and not state["debounce_task"].done():
-            state["debounce_task"].cancel()
-        if state["thumb_task"] and not state["thumb_task"].done():
-            state["thumb_task"].cancel()
-        page.window.prevent_close = False
+        for task_key in ("save_debounce_task", "load_more_task", "debounce_task", "thumb_task", "inspector_task"):
+            t_obj = state.get(task_key)
+            if t_obj and not t_obj.done():
+                t_obj.cancel()
         try:
-            await asyncio.wait_for(page.window.destroy(), timeout=0.5)
+            await asyncio.wait_for(page.window.destroy(), timeout=0.05)
         except Exception:
             pass
         terminate_process_tree()
@@ -351,6 +367,16 @@ async def main(page: ft.Page) -> None:
         _mark_user_activity(0.35)
         val = e.data if isinstance(e.data, str) else (e.control.value or "")
         state["query"] = val
+        q_stripped = val.strip()
+        if 0 < len(q_stripped) < 2:
+            state["search_seq"] += 1
+            if state["debounce_task"] and not state["debounce_task"].done():
+                state["debounce_task"].cancel()
+            progress_ring.visible = False
+            status_text.value = tr("status_min_chars")
+            progress_ring.update()
+            status_text.update()
+            return
         schedule_search(immediate=False)
 
     def _on_search_submit(e) -> None:
@@ -393,7 +419,10 @@ async def main(page: ft.Page) -> None:
     )
 
     def _on_camera_change(e) -> None:
-        state["camera_filter"] = e.control.value or ""
+        val = e.control.value or ""
+        state["camera_filter"] = val
+        if 0 < len(val.strip()) < 2:
+            return
         schedule_search(immediate=False)
 
     def _on_camera_submit(e) -> None:
@@ -460,6 +489,21 @@ async def main(page: ft.Page) -> None:
         visible=(state["category"] == "image"),
         options=[ft.dropdown.Option(k, tr(lbl_key)) for k, lbl_key in GPS_FILTER_OPTIONS],
         on_select=lambda e: _on_filter_change("gps_filter", e.control.value),
+    )
+
+    min_size_dropdown = ft.Dropdown(
+        label=tr("min_size_label"),
+        value=str(state["min_size_kb"]),
+        width=130,
+        dense=True,
+        text_size=12,
+        bgcolor="#161D28",
+        border=_input_border(),
+        options=[
+            ft.dropdown.Option(str(kb), tr(lbl) if kb == 0 else lbl)
+            for kb, lbl in MIN_SIZE_OPTIONS
+        ],
+        on_select=lambda e: _on_filter_change("min_size_kb", int(e.control.value or 0)),
     )
 
     limit_dropdown = ft.Dropdown(
@@ -1592,20 +1636,23 @@ async def main(page: ft.Page) -> None:
         q = state["query"].strip()
         cam_q = state["camera_filter"].strip()
 
-        entries, err = await asyncio.to_thread(
-            search_files,
-            q,
-            state["category"],
-            bool(home_only_cb.value),
-            bool(basename_cb.value),
-            int(state["limit"]),
-            state["gps_filter"],
-            cam_q,
-            state["sort_by"],
-            bool(state["sort_desc"]),
-            bool(include_hidden_cb.value),
-            state["lang"],
-        )
+        try:
+            entries, err = await search_files_async(
+                q,
+                state["category"],
+                bool(home_only_cb.value),
+                bool(basename_cb.value),
+                int(state["limit"]),
+                state["gps_filter"],
+                cam_q,
+                state["sort_by"],
+                bool(state["sort_desc"]),
+                bool(include_hidden_cb.value),
+                state["lang"],
+                int(state["min_size_kb"]),
+            )
+        except asyncio.CancelledError:
+            return
 
         if seq != state["search_seq"] or state["is_closing"]:
             return
@@ -1639,7 +1686,7 @@ async def main(page: ft.Page) -> None:
 
         async def _debounced() -> None:
             if not immediate:
-                await asyncio.sleep(0.14)
+                await asyncio.sleep(0.28)
             if seq == state["search_seq"]:
                 await execute_search(seq)
 
@@ -1673,6 +1720,11 @@ async def main(page: ft.Page) -> None:
         gps_dropdown.options = [ft.dropdown.Option(k, tr(lbl_key)) for k, lbl_key in GPS_FILTER_OPTIONS]
 
         limit_dropdown.label = tr("limit_label")
+        min_size_dropdown.label = tr("min_size_label")
+        min_size_dropdown.options = [
+            ft.dropdown.Option(str(kb), tr(lbl) if kb == 0 else lbl)
+            for kb, lbl in MIN_SIZE_OPTIONS
+        ]
         zoom_slider.tooltip = tr("zoom_tooltip")
         view_toggle_btn.tooltip = tr("view_toggle_tooltip")
         multi_select_btn.tooltip = tr("multi_select_tooltip")
@@ -1796,6 +1848,7 @@ async def main(page: ft.Page) -> None:
                         gps_dropdown,
                         sort_dropdown,
                         sort_dir_btn,
+                        min_size_dropdown,
                         limit_dropdown,
                         ft.Row(
                             spacing=2,
@@ -1862,6 +1915,7 @@ async def main(page: ft.Page) -> None:
             bool(state["sort_desc"]),
             bool(state["include_hidden"]),
             state["lang"],
+            int(state["min_size_kb"]),
         )
         if not init_err:
             state["results"] = init_entries

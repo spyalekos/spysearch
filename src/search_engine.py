@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import shutil
 import stat
@@ -170,87 +171,83 @@ def sort_entries(entries: list[FileEntry], sort_by: SortKeyType, sort_desc: bool
     return entries
 
 
-def search_files(
-    query: str,
-    category: CategoryType = "all",
-    home_only: bool = True,
-    basename_only: bool = False,
-    limit: int = 400,
-    gps_filter: GpsFilterType = "all",
-    camera_filter: str = "",
-    sort_by: SortKeyType = "mtime",
-    sort_desc: bool = True,
-    include_hidden: bool = False,
-    lang: str = "el",
-) -> tuple[list[FileEntry], str | None]:
-    """Execute a plocate search (or instant os.scandir), stat matched files, apply filters & sorting."""
-    home_dir = os.path.expanduser("~")
-    cam_q = camera_filter.strip().lower()
-    need_exif = sort_by == "date_taken" or gps_filter != "all" or bool(cam_q)
-
-    # Instant os.scandir fast-path for empty home-only 'all' view (< 2ms vs 600ms plocate regex)
-    if not query.strip() and category == "all" and home_only and not need_exif:
-        entries: list[FileEntry] = []
-        try:
-            with os.scandir(home_dir) as it:
-                for de in it:
-                    if not include_hidden and de.name.startswith("."):
-                        continue
-                    try:
-                        st = de.stat(follow_symlinks=False)
-                    except OSError:
-                        continue
-                    is_dir = stat.S_ISDIR(st.st_mode)
-                    ext = "" if is_dir else os.path.splitext(de.name)[1].lower()
-                    ctime = getattr(st, "st_birthtime", None) or st.st_ctime
-                    entries.append(
-                        FileEntry(
-                            path=de.path,
-                            name=de.name,
-                            parent=home_dir,
-                            ext=ext,
-                            category=classify_path(ext, is_dir),
-                            size=0 if is_dir else st.st_size,
-                            mtime=st.st_mtime,
-                            mtime_ns=st.st_mtime_ns,
-                            ctime=float(ctime),
-                            is_dir=is_dir,
-                        )
-                    )
-        except OSError:
-            pass
-        return sort_entries(entries, sort_by, sort_desc)[:limit], None
-
-    if not has_plocate():
-        return [], t("plocate_missing", lang)
-
-    # Smarter raw_limit: plocate --regex already filters by extension & non-hidden prefix
-    if not query.strip() and category != "all":
-        raw_limit = max(limit * 4, 6000) if need_exif else max(limit * 2, 2000)
-    elif category != "all" or not include_hidden or home_only or gps_filter != "all":
-        raw_limit = max(limit * 5, 15000)
-    else:
-        raw_limit = limit
-
-    cmd = _build_plocate_cmd(query, category, home_only, basename_only, raw_limit, include_hidden)
-
+def _fast_home_scandir(
+    home_dir: str,
+    include_hidden: bool,
+    sort_by: SortKeyType,
+    sort_desc: bool,
+    limit: int,
+) -> list[FileEntry]:
+    """Instant os.scandir fast-path for empty home-only 'all' view."""
+    entries: list[FileEntry] = []
     try:
-        res = subprocess.run(cmd, capture_output=True, timeout=25)
-    except subprocess.TimeoutExpired:
-        return [], t("search_timeout", lang)
-    except Exception as exc:
-        return [], t("exec_plocate_error", lang, exc=exc)
+        with os.scandir(home_dir) as it:
+            for de in it:
+                if not include_hidden and de.name.startswith("."):
+                    continue
+                try:
+                    st = de.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                is_dir = stat.S_ISDIR(st.st_mode)
+                ext = "" if is_dir else os.path.splitext(de.name)[1].lower()
+                ctime = getattr(st, "st_birthtime", None) or st.st_ctime
+                entries.append(
+                    FileEntry(
+                        path=de.path,
+                        name=de.name,
+                        parent=home_dir,
+                        ext=ext,
+                        category=classify_path(ext, is_dir),
+                        size=0 if is_dir else st.st_size,
+                        mtime=st.st_mtime,
+                        mtime_ns=st.st_mtime_ns,
+                        ctime=float(ctime),
+                        is_dir=is_dir,
+                    )
+                )
+    except OSError:
+        pass
+    return sort_entries(entries, sort_by, sort_desc)[:limit]
 
-    if res.returncode not in (0, 1):
-        err = res.stderr.decode("utf-8", errors="ignore").strip()
-        return [], t("plocate_error", lang, err=err)
 
-    raw_paths = [p for p in res.stdout.decode("utf-8", errors="ignore").split("\x00") if p]
-    tokens = [t_tok.strip().lower() for t_tok in query.strip().split() if t_tok.strip()]
-    target_exts = _CATEGORY_EXT_MAP.get(category)
+def _compute_raw_limit(
+    query: str,
+    category: CategoryType,
+    home_only: bool,
+    include_hidden: bool,
+    gps_filter: GpsFilterType,
+    min_bytes: int,
+    need_exif: bool,
+    limit: int,
+) -> int:
+    if not query.strip() and category != "all" and min_bytes == 0:
+        return max(limit * 4, 6000) if need_exif else max(limit * 2, 2000)
+    if min_bytes > 0 or category != "all" or not include_hidden or home_only or gps_filter != "all":
+        return max(limit * 5, 15000)
+    return limit
 
-    entries = []
-    for path in raw_paths:
+
+def _stat_and_filter_chunk(
+    paths: list[str],
+    home_dir: str,
+    home_only: bool,
+    include_hidden: bool,
+    tokens: list[str],
+    basename_only: bool,
+    target_exts: set[str] | None,
+    category: CategoryType,
+    gps_filter: GpsFilterType,
+    cam_q: str,
+    min_bytes: int,
+    need_exif: bool,
+    limit: int,
+    sort_by: SortKeyType,
+    sort_desc: bool,
+    entries: list[FileEntry],
+) -> bool:
+    """Stat and filter a chunk of paths, appending to entries. Returns True if early-stop reached."""
+    for path in paths:
         if home_only and not (path == home_dir or path.startswith(home_dir + os.sep)):
             continue
         if not include_hidden and _has_hidden_segment(path, home_dir):
@@ -264,7 +261,6 @@ def search_files(
             if not all(tok in target for tok in tokens):
                 continue
 
-        # Pre-stat extension filter to avoid thousands of unnecessary os.stat syscalls
         if target_exts is not None:
             pre_ext = os.path.splitext(path)[1].lower()
             if pre_ext not in target_exts:
@@ -276,6 +272,8 @@ def search_files(
             continue
 
         is_dir = stat.S_ISDIR(st.st_mode)
+        if min_bytes > 0 and (is_dir or st.st_size <= min_bytes):
+            continue
         name = os.path.basename(path) or path
         ext = "" if is_dir else os.path.splitext(name)[1].lower()
         cat = classify_path(ext, is_dir)
@@ -303,26 +301,174 @@ def search_files(
         )
 
         if not need_exif and len(entries) >= limit and sort_by == "path" and not sort_desc:
-            break
+            return True
+    return False
+
+
+def _apply_exif_filters(
+    entries: list[FileEntry],
+    gps_filter: GpsFilterType,
+    cam_q: str,
+) -> list[FileEntry]:
+    """Attach cached/extracted EXIF metadata and apply GPS/camera filters."""
+    img_items = [(e.path, e.mtime_ns) for e in entries if e.category == "image"]
+    if not img_items:
+        return entries
+    exif_map = extract_exif_batch(img_items)
+    filtered: list[FileEntry] = []
+    for e in entries:
+        if e.category == "image":
+            ex = exif_map.get(e.path)
+            e.exif = ex
+            if gps_filter == "with_gps" and not (ex and ex.has_gps):
+                continue
+            if gps_filter == "without_gps" and (ex and ex.has_gps):
+                continue
+            if cam_q:
+                cam_str = f"{ex.camera_make} {ex.camera_model}".lower() if ex else ""
+                if cam_q not in cam_str:
+                    continue
+        filtered.append(e)
+    return filtered
+
+
+def search_files(
+    query: str,
+    category: CategoryType = "all",
+    home_only: bool = True,
+    basename_only: bool = False,
+    limit: int = 400,
+    gps_filter: GpsFilterType = "all",
+    camera_filter: str = "",
+    sort_by: SortKeyType = "mtime",
+    sort_desc: bool = True,
+    include_hidden: bool = False,
+    lang: str = "el",
+    min_size_kb: int = 0,
+) -> tuple[list[FileEntry], str | None]:
+    """Execute a plocate search (or instant os.scandir), stat matched files, apply filters & sorting."""
+    home_dir = os.path.expanduser("~")
+    cam_q = camera_filter.strip().lower()
+    need_exif = sort_by == "date_taken" or gps_filter != "all" or bool(cam_q)
+    min_bytes = max(0, int(min_size_kb)) * 1024
+
+    if not query.strip() and category == "all" and home_only and not need_exif and min_bytes == 0:
+        return _fast_home_scandir(home_dir, include_hidden, sort_by, sort_desc, limit), None
+
+    if not has_plocate():
+        return [], t("plocate_missing", lang)
+
+    raw_limit = _compute_raw_limit(query, category, home_only, include_hidden, gps_filter, min_bytes, need_exif, limit)
+    cmd = _build_plocate_cmd(query, category, home_only, basename_only, raw_limit, include_hidden)
+
+    try:
+        res = subprocess.run(cmd, capture_output=True, timeout=25)
+    except subprocess.TimeoutExpired:
+        return [], t("search_timeout", lang)
+    except Exception as exc:
+        return [], t("exec_plocate_error", lang, exc=exc)
+
+    if res.returncode not in (0, 1):
+        err = res.stderr.decode("utf-8", errors="ignore").strip()
+        return [], t("plocate_error", lang, err=err)
+
+    raw_paths = [p for p in res.stdout.decode("utf-8", errors="ignore").split("\x00") if p]
+    tokens = [t_tok.strip().lower() for t_tok in query.strip().split() if t_tok.strip()]
+    target_exts = _CATEGORY_EXT_MAP.get(category)
+
+    entries: list[FileEntry] = []
+    _stat_and_filter_chunk(
+        raw_paths, home_dir, home_only, include_hidden, tokens, basename_only,
+        target_exts, category, gps_filter, cam_q, min_bytes, need_exif,
+        limit, sort_by, sort_desc, entries,
+    )
 
     if need_exif and entries:
-        img_items = [(e.path, e.mtime_ns) for e in entries if e.category == "image"]
-        if img_items:
-            exif_map = extract_exif_batch(img_items)
-            filtered: list[FileEntry] = []
-            for e in entries:
-                if e.category == "image":
-                    ex = exif_map.get(e.path)
-                    e.exif = ex
-                    if gps_filter == "with_gps" and not (ex and ex.has_gps):
-                        continue
-                    if gps_filter == "without_gps" and (ex and ex.has_gps):
-                        continue
-                    if cam_q:
-                        cam_str = f"{ex.camera_make} {ex.camera_model}".lower() if ex else ""
-                        if cam_q not in cam_str:
-                            continue
-                filtered.append(e)
-            entries = filtered
+        entries = _apply_exif_filters(entries, gps_filter, cam_q)
+
+    return sort_entries(entries, sort_by, sort_desc)[:limit], None
+
+
+async def search_files_async(
+    query: str,
+    category: CategoryType = "all",
+    home_only: bool = True,
+    basename_only: bool = False,
+    limit: int = 400,
+    gps_filter: GpsFilterType = "all",
+    camera_filter: str = "",
+    sort_by: SortKeyType = "mtime",
+    sort_desc: bool = True,
+    include_hidden: bool = False,
+    lang: str = "el",
+    min_size_kb: int = 0,
+) -> tuple[list[FileEntry], str | None]:
+    """Async, cancellable plocate search that kills subprocess & aborts statting immediately on cancel."""
+    home_dir = os.path.expanduser("~")
+    cam_q = camera_filter.strip().lower()
+    need_exif = sort_by == "date_taken" or gps_filter != "all" or bool(cam_q)
+    min_bytes = max(0, int(min_size_kb)) * 1024
+
+    if not query.strip() and category == "all" and home_only and not need_exif and min_bytes == 0:
+        entries = await asyncio.to_thread(_fast_home_scandir, home_dir, include_hidden, sort_by, sort_desc, limit)
+        return entries, None
+
+    if not has_plocate():
+        return [], t("plocate_missing", lang)
+
+    raw_limit = _compute_raw_limit(query, category, home_only, include_hidden, gps_filter, min_bytes, need_exif, limit)
+    cmd = _build_plocate_cmd(query, category, home_only, basename_only, raw_limit, include_hidden)
+
+    proc: asyncio.subprocess.Process | None = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=25)
+    except asyncio.CancelledError:
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+        raise
+    except asyncio.TimeoutError:
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+        return [], t("search_timeout", lang)
+    except Exception as exc:
+        return [], t("exec_plocate_error", lang, exc=exc)
+
+    if proc.returncode not in (0, 1):
+        err = stderr_b.decode("utf-8", errors="ignore").strip()
+        return [], t("plocate_error", lang, err=err)
+
+    raw_paths = [p for p in stdout_b.decode("utf-8", errors="ignore").split("\x00") if p]
+    tokens = [t_tok.strip().lower() for t_tok in query.strip().split() if t_tok.strip()]
+    target_exts = _CATEGORY_EXT_MAP.get(category)
+
+    entries: list[FileEntry] = []
+    chunk_size = 400
+    for i in range(0, len(raw_paths), chunk_size):
+        chunk = raw_paths[i : i + chunk_size]
+        done = await asyncio.to_thread(
+            _stat_and_filter_chunk,
+            chunk, home_dir, home_only, include_hidden, tokens, basename_only,
+            target_exts, category, gps_filter, cam_q, min_bytes, need_exif,
+            limit, sort_by, sort_desc, entries,
+        )
+        if done:
+            break
+        await asyncio.sleep(0)
+
+    if need_exif and entries:
+        entries = await asyncio.to_thread(_apply_exif_filters, entries, gps_filter, cam_q)
 
     return sort_entries(entries, sort_by, sort_desc)[:limit], None
